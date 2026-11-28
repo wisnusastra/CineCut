@@ -33,7 +33,7 @@ class MusicAnalysis {
   final List<double> waveform;
   final List<double> energyCurve;
   final double avgEnergy;
-  final String paceProfile; // chill_lofi, mid_cinematic, dynamic_upbeat, high_energy_drop
+  final String paceProfile;
   final List<MusicSection> sections;
 
   const MusicAnalysis({
@@ -98,7 +98,7 @@ class ShotItem {
   final double startSec;
   final double endSec;
   final String sectionLabel;
-  final String shotType; // WIDE, MEDIUM, CLOSE-UP, TRACKING, DETAIL
+  final String shotType;
   final String title;
   final String direction;
   final String cameraMove;
@@ -205,6 +205,7 @@ class AnalyzedClip {
   final double bestStartSec;
   final double bestEndSec;
   final String thumbPath;
+  final List<String> filmstripPaths;
   final List<String> keyframesBase64;
 
   const AnalyzedClip({
@@ -225,6 +226,7 @@ class AnalyzedClip {
     required this.bestStartSec,
     required this.bestEndSec,
     required this.thumbPath,
+    this.filmstripPaths = const [],
     required this.keyframesBase64,
   });
 
@@ -238,6 +240,7 @@ class AnalyzedClip {
     required Map<Object?, Object?> raw,
   }) {
     final kfRaw = (raw['keyframesBase64'] as List?) ?? const [];
+    final fsRaw = (raw['filmstripPaths'] as List?) ?? const [];
     return AnalyzedClip(
       id: id,
       path: (raw['path'] as String?) ?? '',
@@ -256,6 +259,7 @@ class AnalyzedClip {
       bestStartSec: ((raw['bestStartSec'] as num?) ?? 0.0).toDouble(),
       bestEndSec: ((raw['bestEndSec'] as num?) ?? 3.0).toDouble(),
       thumbPath: (raw['thumbPath'] as String?) ?? '',
+      filmstripPaths: fsRaw.whereType<String>().toList(),
       keyframesBase64: kfRaw.whereType<String>().toList(),
     );
   }
@@ -267,15 +271,37 @@ class TimelineClip {
   final String path;
   final String name;
   final String thumbPath;
+  final List<String> filmstripPaths;
   final double sourceStart;
   final double sourceEnd;
   final double sourceDuration;
-  final double speed; // 0.5 .. 2.0
-  final String transition; // hard_cut, dissolve, dip_black, flash
-  final double volume; // 0.0 .. 1.5
+  final double speed; // 0.25 .. 4.0
+  final String transition; // hard_cut, dissolve, dip_black, flash, zoom_in
+  final double transitionDuration; // 0.12 .. 0.80
+  final double volume; // 0.0 .. 2.0
+  final bool muted;
   final bool hasDialogue;
   final bool isDropCue;
   final String directorNote;
+
+  // Premiere Pro Transform & Motion
+  final double scale; // 1.0 .. 2.5
+  final double rotationDeg; // -180 .. 180
+  final bool flipH;
+
+  // DaVinci Resolve Primary Color Grading + Lift / Gamma / Gain + Look
+  final double exposure; // -2.0 .. 2.0
+  final double contrast; // -0.5 .. 0.5
+  final double saturation; // -1.0 .. 1.0
+  final double temperature; // -1.0 .. 1.0
+  final double tint; // -1.0 .. 1.0
+  final double highlights; // -1.0 .. 1.0
+  final double shadows; // -1.0 .. 1.0
+  final double lift; // -0.25 .. 0.25
+  final double gamma; // -0.4 .. 0.4
+  final double gain; // -0.4 .. 0.4
+  final double sharpen; // 0.0 .. 1.0
+  final String lutPreset; // none, teal_orange, blue_hour, metro_teal, kodak_2383, fuji_chrome, noir_bw, vintage_warm
 
   const TimelineClip({
     required this.id,
@@ -283,49 +309,142 @@ class TimelineClip {
     required this.path,
     required this.name,
     required this.thumbPath,
+    this.filmstripPaths = const [],
     required this.sourceStart,
     required this.sourceEnd,
     required this.sourceDuration,
     this.speed = 1.0,
     this.transition = 'hard_cut',
+    this.transitionDuration = 0.25,
     this.volume = 0.55,
+    this.muted = false,
     this.hasDialogue = false,
     this.isDropCue = false,
     this.directorNote = '',
+    this.scale = 1.0,
+    this.rotationDeg = 0.0,
+    this.flipH = false,
+    this.exposure = 0.0,
+    this.contrast = 0.0,
+    this.saturation = 0.0,
+    this.temperature = 0.0,
+    this.tint = 0.0,
+    this.highlights = 0.0,
+    this.shadows = 0.0,
+    this.lift = 0.0,
+    this.gamma = 0.0,
+    this.gain = 0.0,
+    this.sharpen = 0.0,
+    this.lutPreset = 'none',
   });
 
   double get timelineDuration =>
       ((sourceEnd - sourceStart).clamp(0.15, sourceDuration) /
-              speed.clamp(0.35, 2.5))
-          .clamp(0.15, 300.0);
+              speed.clamp(0.25, 4.0))
+          .clamp(0.15, 600.0);
+
+  bool get hasColorGrade =>
+      exposure.abs() > 0.01 ||
+      contrast.abs() > 0.01 ||
+      saturation.abs() > 0.01 ||
+      temperature.abs() > 0.01 ||
+      tint.abs() > 0.01 ||
+      highlights.abs() > 0.01 ||
+      shadows.abs() > 0.01 ||
+      lift.abs() > 0.005 ||
+      gamma.abs() > 0.01 ||
+      gain.abs() > 0.01 ||
+      sharpen > 0.01 ||
+      lutPreset != 'none';
+
+  bool get hasTransform =>
+      (scale - 1.0).abs() > 0.01 || rotationDeg.abs() > 0.1 || flipH;
 
   TimelineClip copyWith({
+    String? id,
+    String? name,
     double? sourceStart,
     double? sourceEnd,
     double? speed,
     String? transition,
+    double? transitionDuration,
     double? volume,
+    bool? muted,
     bool? hasDialogue,
     bool? isDropCue,
     String? directorNote,
+    double? scale,
+    double? rotationDeg,
+    bool? flipH,
+    double? exposure,
+    double? contrast,
+    double? saturation,
+    double? temperature,
+    double? tint,
+    double? highlights,
+    double? shadows,
+    double? lift,
+    double? gamma,
+    double? gain,
+    double? sharpen,
+    String? lutPreset,
   }) {
     return TimelineClip(
-      id: id,
+      id: id ?? this.id,
       sourceClipId: sourceClipId,
       path: path,
-      name: name,
+      name: name ?? this.name,
       thumbPath: thumbPath,
+      filmstripPaths: filmstripPaths,
       sourceStart: sourceStart ?? this.sourceStart,
       sourceEnd: sourceEnd ?? this.sourceEnd,
       sourceDuration: sourceDuration,
       speed: speed ?? this.speed,
       transition: transition ?? this.transition,
+      transitionDuration: transitionDuration ?? this.transitionDuration,
       volume: volume ?? this.volume,
+      muted: muted ?? this.muted,
       hasDialogue: hasDialogue ?? this.hasDialogue,
       isDropCue: isDropCue ?? this.isDropCue,
       directorNote: directorNote ?? this.directorNote,
+      scale: scale ?? this.scale,
+      rotationDeg: rotationDeg ?? this.rotationDeg,
+      flipH: flipH ?? this.flipH,
+      exposure: exposure ?? this.exposure,
+      contrast: contrast ?? this.contrast,
+      saturation: saturation ?? this.saturation,
+      temperature: temperature ?? this.temperature,
+      tint: tint ?? this.tint,
+      highlights: highlights ?? this.highlights,
+      shadows: shadows ?? this.shadows,
+      lift: lift ?? this.lift,
+      gamma: gamma ?? this.gamma,
+      gain: gain ?? this.gain,
+      sharpen: sharpen ?? this.sharpen,
+      lutPreset: lutPreset ?? this.lutPreset,
     );
   }
+
+  TimelineClip resetColor() => copyWith(
+        exposure: 0.0,
+        contrast: 0.0,
+        saturation: 0.0,
+        temperature: 0.0,
+        tint: 0.0,
+        highlights: 0.0,
+        shadows: 0.0,
+        lift: 0.0,
+        gamma: 0.0,
+        gain: 0.0,
+        sharpen: 0.0,
+        lutPreset: 'none',
+      );
+
+  TimelineClip resetTransform() => copyWith(
+        scale: 1.0,
+        rotationDeg: 0.0,
+        flipH: false,
+      );
 
   Map<String, dynamic> toNativeMap() => <String, dynamic>{
         'path': path,
@@ -333,28 +452,51 @@ class TimelineClip {
         'sourceEnd': sourceEnd,
         'speed': speed,
         'transition': transition,
+        'transitionDuration': transitionDuration,
         'volume': volume,
+        'muted': muted,
         'hasDialogue': hasDialogue,
         'isDropCue': isDropCue,
+        'scale': scale,
+        'rotationDeg': rotationDeg,
+        'flipH': flipH,
+        'exposure': exposure,
+        'contrast': contrast,
+        'saturation': saturation,
+        'temperature': temperature,
+        'tint': tint,
+        'highlights': highlights,
+        'shadows': shadows,
+        'lift': lift,
+        'gamma': gamma,
+        'gain': gain,
+        'sharpen': sharpen,
+        'lutPreset': lutPreset,
       };
 }
 
 class GlobalPolish {
   final String aspectRatio; // 9:16, 16:9, 2.39:1, 4:5
   final String resolution; // 1080p, 4k
-  final int fps; // 24, 30
+  final int fps; // 24, 30, 60
   final String colorProfile; // srgb, p3
   final bool letterbox;
   final double filmGrain;
   final double vignette;
   final double cinemaContrast;
+  final String globalLut; // none, teal_orange, blue_hour, ...
   final String titleText;
   final String titleSubtitle;
-  final String titleStyle; // none, a24, mono, neon, slate
+  final String titleStyle; // none, a24, mono, neon, slate, lower_third
+  final double titleStartSec;
+  final double titleEndSec;
   final double musicStartSec;
   final double musicVolume;
   final bool autoDucking;
   final bool enableSfx;
+  final bool clipAudioMuted;
+  final bool musicMuted;
+  final bool sfxMuted;
 
   const GlobalPolish({
     this.aspectRatio = '9:16',
@@ -362,16 +504,22 @@ class GlobalPolish {
     this.fps = 24,
     this.colorProfile = 'srgb',
     this.letterbox = false,
-    this.filmGrain = 0.22,
-    this.vignette = 0.24,
-    this.cinemaContrast = 0.18,
+    this.filmGrain = 0.16,
+    this.vignette = 0.18,
+    this.cinemaContrast = 0.12,
+    this.globalLut = 'none',
     this.titleText = '',
     this.titleSubtitle = '',
     this.titleStyle = 'none',
+    this.titleStartSec = 0.3,
+    this.titleEndSec = 3.6,
     this.musicStartSec = 0.0,
     this.musicVolume = 0.80,
     this.autoDucking = true,
     this.enableSfx = true,
+    this.clipAudioMuted = false,
+    this.musicMuted = false,
+    this.sfxMuted = false,
   });
 
   GlobalPolish copyWith({
@@ -383,13 +531,19 @@ class GlobalPolish {
     double? filmGrain,
     double? vignette,
     double? cinemaContrast,
+    String? globalLut,
     String? titleText,
     String? titleSubtitle,
     String? titleStyle,
+    double? titleStartSec,
+    double? titleEndSec,
     double? musicStartSec,
     double? musicVolume,
     bool? autoDucking,
     bool? enableSfx,
+    bool? clipAudioMuted,
+    bool? musicMuted,
+    bool? sfxMuted,
   }) {
     return GlobalPolish(
       aspectRatio: aspectRatio ?? this.aspectRatio,
@@ -400,13 +554,53 @@ class GlobalPolish {
       filmGrain: filmGrain ?? this.filmGrain,
       vignette: vignette ?? this.vignette,
       cinemaContrast: cinemaContrast ?? this.cinemaContrast,
+      globalLut: globalLut ?? this.globalLut,
       titleText: titleText ?? this.titleText,
       titleSubtitle: titleSubtitle ?? this.titleSubtitle,
       titleStyle: titleStyle ?? this.titleStyle,
+      titleStartSec: titleStartSec ?? this.titleStartSec,
+      titleEndSec: titleEndSec ?? this.titleEndSec,
       musicStartSec: musicStartSec ?? this.musicStartSec,
       musicVolume: musicVolume ?? this.musicVolume,
       autoDucking: autoDucking ?? this.autoDucking,
       enableSfx: enableSfx ?? this.enableSfx,
+      clipAudioMuted: clipAudioMuted ?? this.clipAudioMuted,
+      musicMuted: musicMuted ?? this.musicMuted,
+      sfxMuted: sfxMuted ?? this.sfxMuted,
+    );
+  }
+}
+
+class LiveScopeData {
+  final List<double> r;
+  final List<double> g;
+  final List<double> b;
+  final List<double> luma;
+  final double hiPct;
+  final double loPct;
+  final double avgIre;
+
+  const LiveScopeData({
+    required this.r,
+    required this.g,
+    required this.b,
+    required this.luma,
+    required this.hiPct,
+    required this.loPct,
+    required this.avgIre,
+  });
+
+  factory LiveScopeData.fromMap(Map<Object?, Object?> raw) {
+    List<double> listOf(String k) =>
+        ((raw[k] as List?) ?? const []).whereType<num>().map((e) => e.toDouble()).toList();
+    return LiveScopeData(
+      r: listOf('r'),
+      g: listOf('g'),
+      b: listOf('b'),
+      luma: listOf('luma'),
+      hiPct: ((raw['hiPct'] as num?) ?? 0.0).toDouble(),
+      loPct: ((raw['loPct'] as num?) ?? 0.0).toDouble(),
+      avgIre: ((raw['avgIre'] as num?) ?? 50.0).toDouble(),
     );
   }
 }

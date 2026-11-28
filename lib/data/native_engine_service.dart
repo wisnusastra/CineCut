@@ -7,6 +7,11 @@ class NativeEngineService {
   static const MethodChannel _channel = MethodChannel('com.cinecut.ios/engine');
 
   final ValueNotifier<double> renderProgress = ValueNotifier<double>(0.0);
+  final ValueNotifier<double> playheadSec = ValueNotifier<double>(0.0);
+  final ValueNotifier<double> previewDuration = ValueNotifier<double>(0.0);
+  final ValueNotifier<bool> isPlaying = ValueNotifier<bool>(false);
+  final ValueNotifier<LiveScopeData?> liveScope = ValueNotifier<LiveScopeData?>(null);
+
   bool _handlerBound = false;
 
   void ensureBound() {
@@ -16,9 +21,137 @@ class NativeEngineService {
       if (call.method == 'renderProgress') {
         final v = (call.arguments as num?)?.toDouble() ?? 0.0;
         renderProgress.value = v.clamp(0.0, 1.0);
+      } else if (call.method == 'playerState' && call.arguments is Map) {
+        final m = call.arguments as Map;
+        final t = ((m['time'] as num?) ?? 0.0).toDouble();
+        final d = ((m['duration'] as num?) ?? 0.0).toDouble();
+        final p = (m['isPlaying'] as bool?) ?? false;
+        playheadSec.value = t;
+        previewDuration.value = d;
+        isPlaying.value = p;
       }
       return null;
     });
+  }
+
+  Map<String, dynamic> _compositionPayload({
+    required List<TimelineClip> clips,
+    required GlobalPolish polish,
+    String? musicPath,
+    bool saveToPhotos = false,
+    double? seekTo,
+  }) {
+    return <String, dynamic>{
+      'clips': clips.map((c) => c.toNativeMap()).toList(),
+      'aspectRatio': polish.aspectRatio,
+      'resolution': polish.resolution,
+      'fps': polish.fps,
+      'colorProfile': polish.colorProfile,
+      'letterbox': polish.letterbox,
+      'filmGrain': polish.filmGrain,
+      'vignette': polish.vignette,
+      'cinemaContrast': polish.cinemaContrast,
+      'globalLut': polish.globalLut,
+      'titleText': polish.titleText,
+      'titleSubtitle': polish.titleSubtitle,
+      'titleStyle': polish.titleStyle,
+      'titleStartSec': polish.titleStartSec,
+      'titleEndSec': polish.titleEndSec,
+      'musicPath': musicPath,
+      'musicStartSec': polish.musicStartSec,
+      'musicVolume': polish.musicVolume,
+      'autoDucking': polish.autoDucking,
+      'enableSfx': polish.enableSfx,
+      'clipAudioMuted': polish.clipAudioMuted,
+      'musicMuted': polish.musicMuted,
+      'sfxMuted': polish.sfxMuted,
+      'saveToPhotos': saveToPhotos,
+      if (seekTo != null) 'seekTo': seekTo,
+    };
+  }
+
+  Future<void> updatePreview({
+    required List<TimelineClip> clips,
+    required GlobalPolish polish,
+    String? musicPath,
+    double? seekTo,
+  }) async {
+    ensureBound();
+    if (clips.isEmpty) {
+      await clearPreview();
+      return;
+    }
+    try {
+      final raw = await _channel.invokeMapMethod<Object?, Object?>(
+        'updatePreview',
+        _compositionPayload(
+          clips: clips,
+          polish: polish,
+          musicPath: musicPath,
+          seekTo: seekTo,
+        ),
+      );
+      if (raw != null) {
+        previewDuration.value = ((raw['duration'] as num?) ?? 0.0).toDouble();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> clearPreview() async {
+    ensureBound();
+    try {
+      await _channel.invokeMethod<dynamic>('clearPreview');
+    } catch (_) {}
+    playheadSec.value = 0.0;
+    previewDuration.value = 0.0;
+    isPlaying.value = false;
+  }
+
+  Future<void> playerPlay({double rate = 1.0}) async {
+    ensureBound();
+    try {
+      await _channel.invokeMethod<dynamic>('playerPlay', <String, dynamic>{'rate': rate});
+      isPlaying.value = true;
+    } catch (_) {}
+  }
+
+  Future<void> playerPause() async {
+    ensureBound();
+    try {
+      await _channel.invokeMethod<dynamic>('playerPause');
+      isPlaying.value = false;
+    } catch (_) {}
+  }
+
+  Future<void> playerSeek(double seconds, {bool exact = false}) async {
+    ensureBound();
+    playheadSec.value = seconds.clamp(0.0, previewDuration.value > 0 ? previewDuration.value : 600.0);
+    try {
+      await _channel.invokeMethod<dynamic>(
+        'playerSeek',
+        <String, dynamic>{'seconds': seconds, 'exact': exact},
+      );
+    } catch (_) {}
+  }
+
+  Future<void> playerStepFrame(int delta) async {
+    ensureBound();
+    try {
+      await _channel.invokeMethod<dynamic>('playerStepFrame', <String, dynamic>{'delta': delta});
+    } catch (_) {}
+  }
+
+  Future<void> refreshLiveScope(double seconds) async {
+    ensureBound();
+    try {
+      final raw = await _channel.invokeMapMethod<Object?, Object?>(
+        'computeLiveScope',
+        <String, dynamic>{'seconds': seconds},
+      );
+      if (raw != null) {
+        liveScope.value = LiveScopeData.fromMap(raw);
+      }
+    } catch (_) {}
   }
 
   Future<List<String>> pickVideosFromPhotos({int limit = 20}) async {
@@ -107,26 +240,12 @@ class NativeEngineService {
     renderProgress.value = 0.01;
     final raw = await _channel.invokeMapMethod<Object?, Object?>(
       'renderTimeline',
-      <String, dynamic>{
-        'clips': clips.map((c) => c.toNativeMap()).toList(),
-        'aspectRatio': polish.aspectRatio,
-        'resolution': polish.resolution,
-        'fps': polish.fps,
-        'colorProfile': polish.colorProfile,
-        'letterbox': polish.letterbox,
-        'filmGrain': polish.filmGrain,
-        'vignette': polish.vignette,
-        'cinemaContrast': polish.cinemaContrast,
-        'titleText': polish.titleText,
-        'titleSubtitle': polish.titleSubtitle,
-        'titleStyle': polish.titleStyle,
-        'musicPath': musicPath,
-        'musicStartSec': polish.musicStartSec,
-        'musicVolume': polish.musicVolume,
-        'autoDucking': polish.autoDucking,
-        'enableSfx': polish.enableSfx,
-        'saveToPhotos': saveToPhotos,
-      },
+      _compositionPayload(
+        clips: clips,
+        polish: polish,
+        musicPath: musicPath,
+        saveToPhotos: saveToPhotos,
+      ),
     );
     if (raw == null || raw['path'] is! String) {
       throw Exception('Render timeline gagal.');

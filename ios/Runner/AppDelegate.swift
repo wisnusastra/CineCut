@@ -8,12 +8,294 @@ import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
 
+// MARK: - Native AVPlayerLayer PlatformView (Real-Time NLE Live Monitor!)
+
+private final class CineCutPlayerContainerView: UIView {
+  let playerLayer = AVPlayerLayer()
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    backgroundColor = .black
+    playerLayer.videoGravity = .resizeAspect
+    playerLayer.backgroundColor = UIColor.black.cgColor
+    layer.addSublayer(playerLayer)
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    playerLayer.frame = bounds
+    CATransaction.commit()
+  }
+}
+
+private final class CineCutPlayerPlatformView: NSObject, FlutterPlatformView {
+  private let container = CineCutPlayerContainerView()
+
+  init(player: AVPlayer) {
+    super.init()
+    container.playerLayer.player = player
+  }
+
+  func view() -> UIView { container }
+}
+
+private final class CineCutPlayerViewFactory: NSObject, FlutterPlatformViewFactory {
+  private let player: AVPlayer
+
+  init(player: AVPlayer) {
+    self.player = player
+    super.init()
+  }
+
+  func create(
+    withFrame frame: CGRect,
+    viewIdentifier viewId: Int64,
+    arguments args: Any?
+  ) -> FlutterPlatformView {
+    return CineCutPlayerPlatformView(player: player)
+  }
+}
+
+// MARK: - Apple "Chase Time" Live Scrubber & Real-Time Playback Manager
+
+private final class CineCutPlayerController {
+  let player = AVPlayer()
+  private var timeObserver: Any?
+  private var endObserver: NSObjectProtocol?
+  private var isSeekInProgress = false
+  private var chaseTime: CMTime = .zero
+  private var pendingExactSeek = false
+  private var currentDuration: Double = 0.0
+  private var currentFps: Int = 24
+  private var activeComposition: AVMutableComposition?
+  private var activeVideoComp: AVVideoComposition?
+  var onPlayerState: ((Double, Double, Bool) -> Void)?
+
+  init() {
+    player.actionAtItemEnd = .pause
+    player.automaticallyWaitsToMinimizeStalling = false
+    setupObservers()
+  }
+
+  deinit {
+    if let obs = timeObserver {
+      player.removeTimeObserver(obs)
+    }
+    if let endObs = endObserver {
+      NotificationCenter.default.removeObserver(endObs)
+    }
+  }
+
+  private func setupObservers() {
+    let interval = CMTime(value: 1, timescale: 30)
+    timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+      guard let self = self else { return }
+      let sec = CMTimeGetSeconds(time)
+      guard sec.isFinite else { return }
+      let playing = self.player.rate != 0
+      self.onPlayerState?(max(0.0, sec), self.currentDuration, playing)
+    }
+    endObserver = NotificationCenter.default.addObserver(
+      forName: .AVPlayerItemDidPlayToEndTime,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let self = self,
+            let item = note.object as? AVPlayerItem,
+            item === self.player.currentItem else { return }
+      self.player.pause()
+      self.onPlayerState?(self.currentDuration, self.currentDuration, false)
+    }
+  }
+
+  func load(
+    composition: AVMutableComposition,
+    videoComp: AVVideoComposition,
+    audioMix: AVAudioMix?,
+    duration: Double,
+    fps: Int,
+    seekTo: Double?
+  ) {
+    let wasPlaying = player.rate != 0
+    let prevSec = seekTo ?? CMTimeGetSeconds(player.currentTime())
+    let clampedSec = (prevSec.isFinite ? min(max(0.0, prevSec), max(0.0, duration - 0.02)) : 0.0)
+
+    let item = AVPlayerItem(asset: composition)
+    item.videoComposition = videoComp
+    item.audioMix = audioMix
+
+    activeComposition = composition
+    activeVideoComp = videoComp
+    currentDuration = duration
+    currentFps = max(24, fps)
+
+    player.replaceCurrentItem(with: item)
+    let target = CMTime(seconds: clampedSec, preferredTimescale: 600)
+    player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+      guard let self = self else { return }
+      if wasPlaying {
+        self.player.play()
+      }
+      self.onPlayerState?(clampedSec, self.currentDuration, self.player.rate != 0)
+    }
+  }
+
+  func clear() {
+    player.pause()
+    player.replaceCurrentItem(with: nil)
+    activeComposition = nil
+    activeVideoComp = nil
+    currentDuration = 0.0
+    onPlayerState?(0.0, 0.0, false)
+  }
+
+  func play(rate: Float = 1.0) {
+    guard player.currentItem != nil else { return }
+    let cur = CMTimeGetSeconds(player.currentTime())
+    if cur.isFinite && currentDuration > 0.2 && cur >= currentDuration - 0.08 {
+      player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        self?.player.rate = rate
+      }
+    } else {
+      player.rate = rate
+    }
+    onPlayerState?(max(0.0, cur.isFinite ? cur : 0.0), currentDuration, true)
+  }
+
+  func pause() {
+    player.pause()
+    let cur = CMTimeGetSeconds(player.currentTime())
+    onPlayerState?(max(0.0, cur.isFinite ? cur : 0.0), currentDuration, false)
+  }
+
+  func scrub(to seconds: Double, exact: Bool) {
+    guard player.currentItem != nil else { return }
+    if player.rate != 0 {
+      player.pause()
+    }
+    let clamped = min(max(0.0, seconds), max(0.0, currentDuration))
+    chaseTime = CMTime(seconds: clamped, preferredTimescale: 600)
+    pendingExactSeek = exact
+    if !isSeekInProgress {
+      trySeekToChaseTime()
+    }
+  }
+
+  func stepFrame(delta: Int) {
+    guard player.currentItem != nil else { return }
+    player.pause()
+    let cur = CMTimeGetSeconds(player.currentTime())
+    let step = Double(delta) / Double(max(24, currentFps))
+    let target = min(max(0.0, (cur.isFinite ? cur : 0.0) + step), max(0.0, currentDuration))
+    scrub(to: target, exact: true)
+    onPlayerState?(target, currentDuration, false)
+  }
+
+  private func trySeekToChaseTime() {
+    guard let item = player.currentItem, item.status != .failed else {
+      isSeekInProgress = false
+      return
+    }
+    isSeekInProgress = true
+    let target = chaseTime
+    let useExact = pendingExactSeek
+    let tol = useExact ? CMTime.zero : CMTime(seconds: 0.06, preferredTimescale: 600)
+    player.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
+      guard let self = self else { return }
+      self.isSeekInProgress = false
+      if CMTimeCompare(target, self.chaseTime) != 0 || (self.pendingExactSeek && !useExact) {
+        self.trySeekToChaseTime()
+      } else {
+        let finalSec = CMTimeGetSeconds(self.chaseTime)
+        self.onPlayerState?(finalSec.isFinite ? finalSec : 0.0, self.currentDuration, self.player.rate != 0)
+      }
+    }
+  }
+
+  func snapshotScope(at seconds: Double, context: CIContext) -> [String: Any]? {
+    guard let comp = activeComposition, let vComp = activeVideoComp else { return nil }
+    let gen = AVAssetImageGenerator(asset: comp)
+    gen.videoComposition = vComp
+    gen.maximumSize = CGSize(width: 160, height: 160)
+    gen.requestedTimeToleranceBefore = CMTime(seconds: 0.15, preferredTimescale: 600)
+    gen.requestedTimeToleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
+    let ts = CMTime(seconds: min(max(0.0, seconds), max(0.0, currentDuration)), preferredTimescale: 600)
+    guard let cg = try? gen.copyCGImage(at: ts, actualTime: nil) else { return nil }
+    let w = cg.width
+    let h = cg.height
+    guard w > 4 && h > 4 else { return nil }
+    let bytesPerRow = w * 4
+    var pixels = [UInt8](repeating: 0, count: h * bytesPerRow)
+    guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+          ) else { return nil }
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+    let bins = 32
+    var rBins = [Int](repeating: 0, count: bins)
+    var gBins = [Int](repeating: 0, count: bins)
+    var bBins = [Int](repeating: 0, count: bins)
+    var lBins = [Int](repeating: 0, count: bins)
+    var hiCount = 0
+    var loCount = 0
+    var lumaSum = 0.0
+    let total = w * h
+
+    for i in stride(from: 0, to: pixels.count, by: 4) {
+      let r = Int(pixels[i])
+      let g = Int(pixels[i + 1])
+      let b = Int(pixels[i + 2])
+      let l = (r * 2126 + g * 7152 + b * 722) / 10000
+      rBins[min(bins - 1, r * bins / 256)] += 1
+      gBins[min(bins - 1, g * bins / 256)] += 1
+      bBins[min(bins - 1, b * bins / 256)] += 1
+      lBins[min(bins - 1, l * bins / 256)] += 1
+      if l >= 242 { hiCount += 1 }
+      if l <= 12 { loCount += 1 }
+      lumaSum += Double(l) / 255.0
+    }
+
+    func norm(_ arr: [Int]) -> [Double] {
+      let peak = max(1, arr.max() ?? 1)
+      return arr.map { Double($0) / Double(peak) }
+    }
+
+    return [
+      "r": norm(rBins),
+      "g": norm(gBins),
+      "b": norm(bBins),
+      "luma": norm(lBins),
+      "hiPct": (Double(hiCount) / Double(max(1, total))) * 100.0,
+      "loPct": (Double(loCount) / Double(max(1, total))) * 100.0,
+      "avgIre": (lumaSum / Double(max(1, total))) * 100.0,
+    ]
+  }
+}
+
+// MARK: - Main AppDelegate (UIScene FlutterImplicitEngineDelegate)
+
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var channel: FlutterMethodChannel?
   private let mediaPicker = CineCutMediaPicker()
+  private let playerController = CineCutPlayerController()
   private var activeExportSession: AVAssetExportSession?
   private var exportProgressTimer: Timer?
+  private let previewBuildQueue = DispatchQueue(label: "com.cinecut.previewBuild", qos: .userInitiated)
+  private var previewBuildGeneration: Int = 0
 
   private static let sharedCIContext: CIContext = {
     if let device = MTLCreateSystemDefaultDevice() {
@@ -36,14 +318,16 @@ import UniformTypeIdentifiers
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
-  /// UIScene lifecycle entry point for Flutter 3.x+: plugins and MethodChannels
-  /// MUST be registered here via `engineBridge` instead of `didFinishLaunchingWithOptions`.
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     registerEngineChannel(with: engineBridge.applicationRegistrar)
   }
 
   private func registerEngineChannel(with registrar: FlutterApplicationRegistrar) {
+    // Register Live AVPlayerLayer PlatformView for real-time NLE monitor!
+    let viewFactory = CineCutPlayerViewFactory(player: playerController.player)
+    registrar.register(viewFactory, withId: "com.cinecut.ios/player_view")
+
     let ch = FlutterMethodChannel(
       name: "com.cinecut.ios/engine",
       binaryMessenger: registrar.messenger()
@@ -52,6 +336,14 @@ import UniformTypeIdentifiers
       self?.handleMethodCall(call, result: result)
     }
     channel = ch
+
+    playerController.onPlayerState = { [weak self] time, duration, isPlaying in
+      self?.channel?.invokeMethod("playerState", arguments: [
+        "time": time,
+        "duration": duration,
+        "isPlaying": isPlaying,
+      ])
+    }
   }
 
   private func topFlutterViewController() -> FlutterViewController? {
@@ -120,7 +412,46 @@ import UniformTypeIdentifiers
       }
       analyzeClip(videoPath: videoPath, result: result)
 
+    // Real-Time NLE Live Preview Controls
+    case "updatePreview":
+      updateLivePreview(args: args, result: result)
+
+    case "clearPreview":
+      playerController.clear()
+      result(true)
+
+    case "playerPlay":
+      let rate = Float((args["rate"] as? NSNumber)?.doubleValue ?? 1.0)
+      playerController.play(rate: rate)
+      result(true)
+
+    case "playerPause":
+      playerController.pause()
+      result(true)
+
+    case "playerSeek":
+      let sec = (args["seconds"] as? NSNumber)?.doubleValue ?? 0.0
+      let exact = (args["exact"] as? Bool) ?? false
+      playerController.scrub(to: sec, exact: exact)
+      result(true)
+
+    case "playerStepFrame":
+      let delta = (args["delta"] as? NSNumber)?.intValue ?? 1
+      playerController.stepFrame(delta: delta)
+      result(true)
+
+    case "computeLiveScope":
+      let sec = (args["seconds"] as? NSNumber)?.doubleValue ?? 0.0
+      previewBuildQueue.async { [weak self] in
+        guard let self = self else { return }
+        let scope = self.playerController.snapshotScope(at: sec, context: Self.sharedCIContext)
+        DispatchQueue.main.async {
+          result(scope)
+        }
+      }
+
     case "renderTimeline":
+      playerController.pause()
       renderTimeline(args: args, result: result)
 
     case "cancelRender":
@@ -151,13 +482,51 @@ import UniformTypeIdentifiers
     }
   }
 
-  // MARK: - Storage Directories
-
   private static func docsSubdir(_ name: String) -> URL {
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     let dir = docs.appendingPathComponent(name, isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     return dir
+  }
+
+  // MARK: - Live Preview Builder (< 40ms in-memory AVComposition swap!)
+
+  private func updateLivePreview(args: [String: Any], result: @escaping FlutterResult) {
+    previewBuildGeneration += 1
+    let gen = previewBuildGeneration
+    let seekTo = (args["seekTo"] as? NSNumber)?.doubleValue
+
+    previewBuildQueue.async { [weak self] in
+      guard let self = self else { return }
+      guard let built = Self.buildComposition(args: args, isPreview: true) else {
+        DispatchQueue.main.async {
+          if gen == self.previewBuildGeneration {
+            self.playerController.clear()
+          }
+          result(["duration": 0.0])
+        }
+        return
+      }
+      DispatchQueue.main.async {
+        guard gen == self.previewBuildGeneration else {
+          result(["duration": built.totalDuration])
+          return
+        }
+        self.playerController.load(
+          composition: built.composition,
+          videoComp: built.videoComposition,
+          audioMix: built.audioMix,
+          duration: built.totalDuration,
+          fps: built.fps,
+          seekTo: seekTo
+        )
+        result([
+          "duration": built.totalDuration,
+          "width": Int(built.renderSize.width),
+          "height": Int(built.renderSize.height),
+        ])
+      }
+    }
   }
 
   // MARK: - Extract Audio from Reference Video
@@ -215,7 +584,6 @@ import UniformTypeIdentifiers
         return
       }
 
-      // Decode mono 16kHz Float32 PCM (cap analysis at 240s to keep RAM crisp)
       let sampleRate: Double = 16_000.0
       let maxSamples = Int(sampleRate * min(duration, 240.0))
       var samples = [Float]()
@@ -269,7 +637,6 @@ import UniformTypeIdentifiers
         return
       }
 
-      // 1. 64-bin visual waveform
       let binCount = 64
       let binSize = max(1, samples.count / binCount)
       var waveform = [Double]()
@@ -291,8 +658,7 @@ import UniformTypeIdentifiers
         waveform.append(Double(min(1.0, max(0.06, b / maxWave))))
       }
 
-      // 2. Short-time RMS energy envelope (hop = 50ms -> 20 Hz envelope for sharp beat accuracy)
-      let hopSize = 800 // 50ms @ 16kHz
+      let hopSize = 800
       let frameCount = max(1, samples.count / hopSize)
       var energy = [Float](repeating: 0, count: frameCount)
       var maxEnergy: Float = 0.0001
@@ -308,16 +674,14 @@ import UniformTypeIdentifiers
       }
       for i in 0..<frameCount { energy[i] /= maxEnergy }
 
-      // 3. Onset novelty curve (positive first difference of energy)
       var onset = [Float](repeating: 0, count: frameCount)
       for i in 1..<frameCount {
         onset[i] = max(0, energy[i] - energy[i - 1])
       }
 
-      // 4. Autocorrelation BPM estimator (68 .. 172 BPM)
-      let envRate = sampleRate / Double(hopSize) // 20.0 Hz
-      let minLag = max(4, Int(round(envRate * 60.0 / 172.0))) // ~7
-      let maxLag = min(frameCount / 3, Int(round(envRate * 60.0 / 68.0))) // ~18
+      let envRate = sampleRate / Double(hopSize)
+      let minLag = max(4, Int(round(envRate * 60.0 / 172.0)))
+      let maxLag = min(frameCount / 3, Int(round(envRate * 60.0 / 68.0)))
       var bestLag = 10
       var bestScore: Float = -1
       if maxLag > minLag {
@@ -327,7 +691,6 @@ import UniformTypeIdentifiers
           for i in 0..<limit {
             sum += onset[i] * onset[i + lag]
           }
-          // Gentle musical preference toward 90..136 BPM to avoid half/double-time errors
           let candBpm = 60.0 * envRate / Double(lag)
           let prior: Float = (candBpm >= 84 && candBpm <= 142) ? 1.15 : 0.95
           let score = (sum / Float(max(1, limit))) * prior
@@ -341,7 +704,6 @@ import UniformTypeIdentifiers
       bpm = min(max(bpm, 68.0), 172.0)
       let beatInterval = 60.0 / bpm
 
-      // 5. Phase-aligned Beat Grid + Local Onset Snapping
       var bestPhase = 0.0
       var bestPhaseScore: Float = -1
       let phaseSteps = 12
@@ -363,7 +725,6 @@ import UniformTypeIdentifiers
       var beats = [Double]()
       var t = bestPhase
       while t < duration - 0.05 {
-        // Refine +/- 50ms around grid to snap onto exact transient
         let centerIdx = min(frameCount - 1, max(0, Int(round(t * envRate))))
         var peakIdx = centerIdx
         let lo = max(0, centerIdx - 1)
@@ -375,8 +736,7 @@ import UniformTypeIdentifiers
         t += beatInterval
       }
 
-      // 6. Main Beat Drop Detector (largest sustained energy jump between 15% and 78% of track)
-      let smoothWin = max(4, Int(round(1.5 * envRate))) // 1.5s window
+      let smoothWin = max(4, Int(round(1.5 * envRate)))
       var dropSec = min(duration * 0.35, 10.0)
       var bestJump: Float = -1
       let searchStart = max(smoothWin, Int(Double(frameCount) * 0.14))
@@ -396,12 +756,10 @@ import UniformTypeIdentifiers
           }
         }
       }
-      // Snap dropSec to nearest beat for razor-sharp musical drop!
       if let nearest = beats.min(by: { abs($0 - dropSec) < abs($1 - dropSec) }) {
         dropSec = nearest
       }
 
-      // 7. Auto Musical Sections (strictly monotonic even for short 4-7s clips)
       let introEnd = min(duration * 0.25, max(1.0, min(dropSec * 0.45, 6.0)))
       let buildEnd = min(duration * 0.65, max(introEnd + 0.5, dropSec))
       let dropEnd = min(duration * 0.90, max(buildEnd + 0.8, duration * 0.82))
@@ -433,7 +791,6 @@ import UniformTypeIdentifiers
         paceProfile = "mid_cinematic"
       }
 
-      // Downsample energy curve to 40 points for compact transport to Dart/AI
       var energyCurve = [Double]()
       let eBins = 40
       let eStep = max(1, frameCount / eBins)
@@ -446,24 +803,23 @@ import UniformTypeIdentifiers
         energyCurve.append(Double(sum / Float(b - a)))
       }
 
-      let payload: [String: Any] = [
-        "duration": duration,
-        "bpm": (bpm * 10.0).rounded() / 10.0,
-        "beats": beats,
-        "dropSec": (dropSec * 100.0).rounded() / 100.0,
-        "waveform": waveform,
-        "energyCurve": energyCurve,
-        "avgEnergy": globalAvg,
-        "paceProfile": paceProfile,
-        "sections": sections,
-      ]
       DispatchQueue.main.async {
-        result(payload)
+        result([
+          "duration": duration,
+          "bpm": (bpm * 10.0).rounded() / 10.0,
+          "beats": beats,
+          "dropSec": (dropSec * 100.0).rounded() / 100.0,
+          "waveform": waveform,
+          "energyCurve": energyCurve,
+          "avgEnergy": globalAvg,
+          "paceProfile": paceProfile,
+          "sections": sections,
+        ])
       }
     }
   }
 
-  // MARK: - Prepare Compact Audio Snippet for Gemini Multimodal Audio API
+  // MARK: - Prepare Compact Audio Snippet for Gemini Audio API
 
   private func prepareAudioForAI(
     audioPath: String,
@@ -478,7 +834,6 @@ import UniformTypeIdentifiers
       let clampedStart = min(max(0.0, startSec), max(0.0, total - 1.0))
       let clipDur = min(max(1.0, maxSeconds), max(1.0, total - clampedStart))
 
-      // Fast path: if file is already small (< 1.8 MB) and starting at 0 with full length
       if clampedStart < 0.2 && total <= maxSeconds + 2.0,
          let raw = try? Data(contentsOf: srcURL),
          raw.count <= 1_800_000 {
@@ -491,16 +846,11 @@ import UniformTypeIdentifiers
         default: mime = "audio/mp4"
         }
         DispatchQueue.main.async {
-          result([
-            "base64": raw.base64EncodedString(),
-            "mimeType": mime,
-            "duration": total,
-          ])
+          result(["base64": raw.base64EncodedString(), "mimeType": mime, "duration": total])
         }
         return
       }
 
-      // Trim to compact M4A snippet for fast upload to Gemini Audio
       let outURL = FileManager.default.temporaryDirectory
         .appendingPathComponent("cinecut_ai_audio_\(Int(Date().timeIntervalSince1970)).m4a")
       try? FileManager.default.removeItem(at: outURL)
@@ -521,26 +871,18 @@ import UniformTypeIdentifiers
         defer { try? FileManager.default.removeItem(at: outURL) }
         if exporter.status == .completed, let data = try? Data(contentsOf: outURL) {
           DispatchQueue.main.async {
-            result([
-              "base64": data.base64EncodedString(),
-              "mimeType": "audio/mp4",
-              "duration": clipDur,
-            ])
+            result(["base64": data.base64EncodedString(), "mimeType": "audio/mp4", "duration": clipDur])
           }
         } else {
           DispatchQueue.main.async {
-            result(FlutterError(
-              code: "audio_prep",
-              message: exporter.error?.localizedDescription ?? "Gagal menyiapkan audio AI.",
-              details: nil
-            ))
+            result(FlutterError(code: "audio_prep", message: exporter.error?.localizedDescription ?? "Gagal menyiapkan audio AI.", details: nil))
           }
         }
       }
     }
   }
 
-  // MARK: - On-Device Video Clip Analyzer (Quality, Motion, Luma, Golden Trim, Keyframes)
+  // MARK: - On-Device Clip Analyzer + 6-Frame NLE Filmstrip Generator
 
   private func analyzeClip(videoPath: String, result: @escaping FlutterResult) {
     DispatchQueue.global(qos: .userInitiated).async {
@@ -562,7 +904,6 @@ import UniformTypeIdentifiers
       let fps = Double(vTrack.nominalFrameRate > 0 ? vTrack.nominalFrameRate : 30.0)
       let hasAudio = !asset.tracks(withMediaType: .audio).isEmpty
 
-      // Quick speech/audio RMS probe (first 4 seconds)
       var audioRms: Double = 0.0
       if let aTrack = asset.tracks(withMediaType: .audio).first,
          let reader = try? AVAssetReader(asset: asset) {
@@ -608,38 +949,40 @@ import UniformTypeIdentifiers
       }
       let hasDialogue = hasAudio && audioRms > 0.032
 
-      // Generate 3 keyframes (20%, 50%, 80%) for AI Vision + Thumbnail + Motion/Luma/Sharpness
+      // Generate 6 filmstrip thumbnails (180px) for Premiere/CapCut NLE track + 3 keyframes for AI
       let gen = AVAssetImageGenerator(asset: asset)
       gen.appliesPreferredTrackTransform = true
-      gen.maximumSize = CGSize(width: 320, height: 320)
+      gen.maximumSize = CGSize(width: 220, height: 220)
       gen.requestedTimeToleranceBefore = CMTime(seconds: 0.25, preferredTimescale: 600)
       gen.requestedTimeToleranceAfter = CMTime(seconds: 0.25, preferredTimescale: 600)
 
-      let sampleFracs = [0.20, 0.50, 0.80]
+      let stripFracs = [0.08, 0.25, 0.42, 0.58, 0.75, 0.92]
       var ciFrames = [CIImage]()
       var keyframesBase64 = [String]()
+      var filmstripPaths = [String]()
       var thumbPath = ""
 
       let thumbDir = Self.docsSubdir("cinecut_thumbs")
-      let thumbURL = thumbDir.appendingPathComponent("T_\(abs(videoPath.hashValue))_\(Int(duration * 10)).jpg")
+      let hash = abs(videoPath.hashValue)
 
-      for (idx, frac) in sampleFracs.enumerated() {
+      for (idx, frac) in stripFracs.enumerated() {
         let ts = CMTime(seconds: min(max(0.0, duration * frac), max(0.0, duration - 0.05)), preferredTimescale: 600)
         if let cg = try? gen.copyCGImage(at: ts, actualTime: nil) {
-          let ci = CIImage(cgImage: cg)
-          ciFrames.append(ci)
-          let ui = UIImage(cgImage: cg)
-          if let jpg = ui.jpegData(compressionQuality: 0.65) {
-            keyframesBase64.append(jpg.base64EncodedString())
-            if idx == 1 || thumbPath.isEmpty {
-              try? jpg.write(to: thumbURL, options: .atomic)
-              thumbPath = thumbURL.path
+          let stripURL = thumbDir.appendingPathComponent("FS_\(hash)_\(idx).jpg")
+          if let jpg = UIImage(cgImage: cg).jpegData(compressionQuality: 0.62) {
+            try? jpg.write(to: stripURL, options: .atomic)
+            filmstripPaths.append(stripURL.path)
+            if idx == 2 || thumbPath.isEmpty {
+              thumbPath = stripURL.path
+            }
+            if idx == 1 || idx == 3 || idx == 4 {
+              ciFrames.append(CIImage(cgImage: cg))
+              keyframesBase64.append(jpg.base64EncodedString())
             }
           }
         }
       }
 
-      // Compute Luma, Sharpness, & Motion Score via GPU CoreImage
       var brightness = 0.5
       var sharpness = 0.5
       var motionScore = 0.35
@@ -671,30 +1014,29 @@ import UniformTypeIdentifiers
         }
       }
 
-      // Golden Segment: skip first/last 12% camera pick-up/put-down shake on clips > 3s
       let bestStart: Double = duration > 3.2 ? min(duration * 0.12, 1.2) : 0.0
       let bestEnd: Double = duration > 3.2 ? max(bestStart + 1.5, duration * 0.88) : duration
 
-      let payload: [String: Any] = [
-        "path": videoPath,
-        "duration": (duration * 100.0).rounded() / 100.0,
-        "width": Int(width),
-        "height": Int(height),
-        "fps": (fps * 10.0).rounded() / 10.0,
-        "isPortrait": height >= width,
-        "hasAudio": hasAudio,
-        "hasDialogue": hasDialogue,
-        "audioRms": audioRms,
-        "brightness": brightness,
-        "sharpness": sharpness,
-        "motionScore": motionScore,
-        "bestStartSec": (bestStart * 100.0).rounded() / 100.0,
-        "bestEndSec": (bestEnd * 100.0).rounded() / 100.0,
-        "thumbPath": thumbPath,
-        "keyframesBase64": keyframesBase64,
-      ]
       DispatchQueue.main.async {
-        result(payload)
+        result([
+          "path": videoPath,
+          "duration": (duration * 100.0).rounded() / 100.0,
+          "width": Int(width),
+          "height": Int(height),
+          "fps": (fps * 10.0).rounded() / 10.0,
+          "isPortrait": height >= width,
+          "hasAudio": hasAudio,
+          "hasDialogue": hasDialogue,
+          "audioRms": audioRms,
+          "brightness": brightness,
+          "sharpness": sharpness,
+          "motionScore": motionScore,
+          "bestStartSec": (bestStart * 100.0).rounded() / 100.0,
+          "bestEndSec": (bestEnd * 100.0).rounded() / 100.0,
+          "thumbPath": thumbPath,
+          "filmstripPaths": filmstripPaths,
+          "keyframesBase64": keyframesBase64,
+        ])
       }
     }
   }
@@ -740,7 +1082,6 @@ import UniformTypeIdentifiers
       var phase = 0.0
       for i in 0..<count {
         let t = Double(i) / Double(count)
-        // Smooth sub-bass sweep 48Hz -> 130Hz + gentle airy swell
         let freq = 48.0 + 82.0 * (t * t)
         phase += 2.0 * Double.pi * freq / Double(sr)
         let env = pow(t, 1.8) * (t > 0.92 ? max(0.0, (1.0 - t) / 0.08) : 1.0)
@@ -791,8 +1132,8 @@ import UniformTypeIdentifiers
     data.append(contentsOf: "WAVE".utf8)
     data.append(contentsOf: "fmt ".utf8)
     appendU32(16)
-    appendU16(1) // PCM
-    appendU16(1) // mono
+    appendU16(1)
+    appendU16(1)
     appendU32(UInt32(sampleRate))
     appendU32(UInt32(sampleRate * 2))
     appendU16(2)
@@ -808,26 +1149,126 @@ import UniformTypeIdentifiers
     try? data.write(to: url, options: .atomic)
   }
 
-  // MARK: - Native GPU AVMutableComposition + CoreImage Cinema Renderer
+  // MARK: - Unified Premiere Pro × DaVinci Resolve GPU Composition Builder
 
-  private struct RenderedSegmentMeta {
+  private struct SegmentMeta {
     let timelineStart: Double
     let timelineEnd: Double
     let orientation: CGImagePropertyOrientation
     let transition: String
+    let transitionDuration: Double
     let isDropCue: Bool
+    // Premiere Pro Transform
+    let scale: Double
+    let rotationDeg: Double
+    let flipH: Bool
+    // DaVinci Resolve Primary Color + Lift / Gamma / Gain + Look
+    let exposure: Double
+    let contrast: Double
+    let saturation: Double
+    let temperature: Double
+    let tint: Double
+    let highlights: Double
+    let shadows: Double
+    let lift: Double
+    let gamma: Double
+    let gain: Double
+    let sharpen: Double
+    let lutPreset: String
+  }
+
+  private struct BuiltComposition {
+    let composition: AVMutableComposition
+    let videoComposition: AVMutableVideoComposition
+    let audioMix: AVAudioMix?
+    let totalDuration: Double
+    let renderSize: CGSize
+    let fps: Int
   }
 
   private static func cgOrientation(from transform: CGAffineTransform) -> CGImagePropertyOrientation {
     let angle = atan2(transform.b, transform.a)
-    if abs(angle - .pi / 2.0) < 0.35 {
-      return .right
-    } else if abs(angle + .pi / 2.0) < 0.35 {
-      return .left
-    } else if abs(angle) > 2.5 {
-      return .down
-    }
+    if abs(angle - .pi / 2.0) < 0.35 { return .right }
+    if abs(angle + .pi / 2.0) < 0.35 { return .left }
+    if abs(angle) > 2.5 { return .down }
     return .up
+  }
+
+  private static func applyDaVinciLook(_ preset: String, to input: CIImage) -> CIImage {
+    switch preset {
+    case "teal_orange":
+      return input
+        .applyingFilter("CITemperatureAndTint", parameters: [
+          "inputNeutral": CIVector(x: 6500, y: 0),
+          "inputTargetNeutral": CIVector(x: 7150, y: -6),
+        ])
+        .applyingFilter("CIColorMatrix", parameters: [
+          "inputRVector": CIVector(x: 1.04, y: 0.02, z: -0.02, w: 0),
+          "inputGVector": CIVector(x: -0.01, y: 1.01, z: 0.02, w: 0),
+          "inputBVector": CIVector(x: -0.03, y: 0.05, z: 1.04, w: 0),
+          "inputBiasVector": CIVector(x: -0.015, y: 0.008, z: 0.022, w: 0),
+        ])
+    case "blue_hour":
+      return input
+        .applyingFilter("CITemperatureAndTint", parameters: [
+          "inputNeutral": CIVector(x: 6500, y: 0),
+          "inputTargetNeutral": CIVector(x: 8200, y: 6),
+        ])
+        .applyingFilter("CIColorMatrix", parameters: [
+          "inputRVector": CIVector(x: 0.94, y: 0.0, z: 0.0, w: 0),
+          "inputGVector": CIVector(x: 0.0, y: 0.99, z: 0.02, w: 0),
+          "inputBVector": CIVector(x: 0.0, y: 0.04, z: 1.10, w: 0),
+          "inputBiasVector": CIVector(x: -0.02, y: 0.005, z: 0.035, w: 0),
+        ])
+    case "metro_teal":
+      return input
+        .applyingFilter("CITemperatureAndTint", parameters: [
+          "inputNeutral": CIVector(x: 6500, y: 0),
+          "inputTargetNeutral": CIVector(x: 7800, y: -16),
+        ])
+        .applyingFilter("CIColorControls", parameters: [
+          kCIInputContrastKey: 1.08,
+          kCIInputSaturationKey: 1.06,
+        ])
+    case "kodak_2383":
+      return input
+        .applyingFilter("CIColorMatrix", parameters: [
+          "inputRVector": CIVector(x: 1.06, y: 0.02, z: -0.03, w: 0),
+          "inputGVector": CIVector(x: 0.01, y: 1.00, z: -0.01, w: 0),
+          "inputBVector": CIVector(x: -0.03, y: 0.02, z: 0.96, w: 0),
+          "inputBiasVector": CIVector(x: -0.01, y: -0.005, z: 0.015, w: 0),
+        ])
+        .applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: 1.10])
+    case "fuji_chrome":
+      return input
+        .applyingFilter("CIColorMatrix", parameters: [
+          "inputRVector": CIVector(x: 0.98, y: 0.01, z: 0.0, w: 0),
+          "inputGVector": CIVector(x: 0.0, y: 1.03, z: 0.01, w: 0),
+          "inputBVector": CIVector(x: 0.0, y: 0.02, z: 1.04, w: 0),
+        ])
+        .applyingFilter("CIColorControls", parameters: [
+          kCIInputContrastKey: 1.05,
+          kCIInputSaturationKey: 0.90,
+        ])
+    case "noir_bw":
+      return input
+        .applyingFilter("CIColorControls", parameters: [
+          kCIInputSaturationKey: 0.0,
+          kCIInputContrastKey: 1.22,
+        ])
+    case "vintage_warm":
+      return input
+        .applyingFilter("CITemperatureAndTint", parameters: [
+          "inputNeutral": CIVector(x: 6500, y: 0),
+          "inputTargetNeutral": CIVector(x: 5600, y: 8),
+        ])
+        .applyingFilter("CIColorControls", parameters: [
+          kCIInputContrastKey: 0.96,
+          kCIInputSaturationKey: 0.92,
+        ])
+    default:
+      return input
+    }
   }
 
   private static func renderTitleOverlay(
@@ -849,8 +1290,9 @@ import UniformTypeIdentifiers
       ctx.cgContext.clear(rect)
 
       let shortSide = min(size.width, size.height)
-      let titleSize = max(28.0, shortSide * (style == "a24" ? 0.068 : 0.056))
-      let subSize = max(14.0, shortSide * 0.022)
+      let isLowerThird = (style == "lower_third")
+      let titleSize = max(22.0, shortSide * (isLowerThird ? 0.044 : (style == "a24" ? 0.068 : 0.056)))
+      let subSize = max(12.0, shortSide * (isLowerThird ? 0.020 : 0.022))
 
       let titleFont: UIFont
       let subFont: UIFont
@@ -864,7 +1306,7 @@ import UniformTypeIdentifiers
           ?? UIFont.systemFont(ofSize: titleSize, weight: .bold)
         subFont = UIFont.monospacedSystemFont(ofSize: subSize, weight: .medium)
         titleColor = UIColor(white: 0.98, alpha: 0.96)
-        subColor = UIColor(red: 0.90, green: 0.66, blue: 0.23, alpha: 0.92)
+        subColor = UIColor(red: 0.90, green: 0.66, blue: 0.23, alpha: 0.94)
         kern = titleSize * 0.14
       case "neon":
         titleFont = UIFont.systemFont(ofSize: titleSize, weight: .heavy)
@@ -872,13 +1314,13 @@ import UniformTypeIdentifiers
         titleColor = UIColor(red: 0.96, green: 0.80, blue: 0.34, alpha: 0.98)
         subColor = UIColor(red: 0.56, green: 0.92, blue: 0.94, alpha: 0.92)
         kern = titleSize * 0.08
-      case "slate":
-        titleFont = UIFont.monospacedSystemFont(ofSize: titleSize * 0.85, weight: .bold)
-        subFont = UIFont.monospacedSystemFont(ofSize: subSize, weight: .regular)
-        titleColor = UIColor(white: 0.96, alpha: 0.95)
-        subColor = UIColor(white: 0.78, alpha: 0.88)
-        kern = titleSize * 0.10
-      default: // mono / minimal
+      case "slate", "lower_third":
+        titleFont = UIFont.systemFont(ofSize: titleSize, weight: .bold)
+        subFont = UIFont.monospacedSystemFont(ofSize: subSize, weight: .medium)
+        titleColor = UIColor(white: 0.98, alpha: 0.96)
+        subColor = UIColor(red: 0.90, green: 0.66, blue: 0.23, alpha: 0.92)
+        kern = titleSize * 0.08
+      default:
         titleFont = UIFont.systemFont(ofSize: titleSize * 0.9, weight: .light)
         subFont = UIFont.monospacedSystemFont(ofSize: subSize, weight: .medium)
         titleColor = UIColor(white: 0.98, alpha: 0.96)
@@ -887,7 +1329,7 @@ import UniformTypeIdentifiers
       }
 
       let para = NSMutableParagraphStyle()
-      para.alignment = .center
+      para.alignment = isLowerThird ? .left : .center
       para.lineBreakMode = .byWordWrapping
 
       let shadow = NSShadow()
@@ -895,21 +1337,35 @@ import UniformTypeIdentifiers
       shadow.shadowBlurRadius = 14
       shadow.shadowOffset = CGSize(width: 0, height: 3)
 
+      if isLowerThird {
+        let x = size.width * 0.08
+        let y = size.height * 0.78
+        // Amber vertical accent bar (Premiere Pro Lower Third signature)
+        UIColor(red: 0.90, green: 0.66, blue: 0.23, alpha: 0.95).setFill()
+        UIBezierPath(roundedRect: CGRect(x: x, y: y, width: max(5, shortSide * 0.008), height: titleSize * 1.95), cornerRadius: 3).fill()
+        let textX = x + max(16, shortSide * 0.025)
+        let boxW = size.width - textX - size.width * 0.08
+        if !cleanTitle.isEmpty {
+          NSAttributedString(string: cleanTitle.uppercased(), attributes: [
+            .font: titleFont, .foregroundColor: titleColor, .paragraphStyle: para, .kern: kern, .shadow: shadow,
+          ]).draw(in: CGRect(x: textX, y: y, width: boxW, height: titleSize * 1.35))
+        }
+        if !cleanSub.isEmpty {
+          NSAttributedString(string: cleanSub.uppercased(), attributes: [
+            .font: subFont, .foregroundColor: subColor, .paragraphStyle: para, .kern: subSize * 0.16, .shadow: shadow,
+          ]).draw(in: CGRect(x: textX, y: y + titleSize * 1.25, width: boxW, height: subSize * 1.8))
+        }
+        return
+      }
+
       let marginX = size.width * 0.10
       let boxW = size.width - marginX * 2.0
       let centerY = size.height * 0.46
 
       if !cleanTitle.isEmpty {
-        let attr = NSAttributedString(
-          string: cleanTitle.uppercased(),
-          attributes: [
-            .font: titleFont,
-            .foregroundColor: titleColor,
-            .paragraphStyle: para,
-            .kern: kern,
-            .shadow: shadow,
-          ]
-        )
+        let attr = NSAttributedString(string: cleanTitle.uppercased(), attributes: [
+          .font: titleFont, .foregroundColor: titleColor, .paragraphStyle: para, .kern: kern, .shadow: shadow,
+        ])
         let h = attr.boundingRect(
           with: CGSize(width: boxW, height: size.height * 0.3),
           options: [.usesLineFragmentOrigin, .usesFontLeading],
@@ -919,27 +1375,16 @@ import UniformTypeIdentifiers
       }
 
       if !cleanSub.isEmpty {
-        let attrSub = NSAttributedString(
-          string: cleanSub.uppercased(),
-          attributes: [
-            .font: subFont,
-            .foregroundColor: subColor,
-            .paragraphStyle: para,
-            .kern: subSize * 0.22,
-            .shadow: shadow,
-          ]
-        )
-        attrSub.draw(in: CGRect(x: marginX, y: centerY + titleSize * 0.72, width: boxW, height: subSize * 2.5))
+        NSAttributedString(string: cleanSub.uppercased(), attributes: [
+          .font: subFont, .foregroundColor: subColor, .paragraphStyle: para, .kern: subSize * 0.22, .shadow: shadow,
+        ]).draw(in: CGRect(x: marginX, y: centerY + titleSize * 0.72, width: boxW, height: subSize * 2.5))
       }
     }
     return CIImage(image: uiImage)
   }
 
-  private func renderTimeline(args: [String: Any], result: @escaping FlutterResult) {
-    guard let clipDicts = args["clips"] as? [[String: Any]], !clipDicts.isEmpty else {
-      result(FlutterError(code: "no_clips", message: "Timeline kosong — tambahkan minimal 1 klip video.", details: nil))
-      return
-    }
+  private static func buildComposition(args: [String: Any], isPreview: Bool) -> BuiltComposition? {
+    guard let clipDicts = args["clips"] as? [[String: Any]], !clipDicts.isEmpty else { return nil }
 
     let aspectRatio = (args["aspectRatio"] as? String) ?? "9:16"
     let resolution = (args["resolution"] as? String) ?? "1080p"
@@ -949,447 +1394,504 @@ import UniformTypeIdentifiers
     let filmGrain = min(max((args["filmGrain"] as? NSNumber)?.doubleValue ?? 0.0, 0.0), 1.0)
     let vignette = min(max((args["vignette"] as? NSNumber)?.doubleValue ?? 0.0, 0.0), 1.0)
     let cinemaContrast = min(max((args["cinemaContrast"] as? NSNumber)?.doubleValue ?? 0.0, 0.0), 1.0)
+    let globalLut = (args["globalLut"] as? String) ?? "none"
     let titleText = (args["titleText"] as? String) ?? ""
     let titleSubtitle = (args["titleSubtitle"] as? String) ?? ""
     let titleStyle = (args["titleStyle"] as? String) ?? "none"
+    let titleStartSec = max(0.0, (args["titleStartSec"] as? NSNumber)?.doubleValue ?? 0.25)
+    let titleEndSec = max(titleStartSec + 0.6, (args["titleEndSec"] as? NSNumber)?.doubleValue ?? 3.6)
 
     let musicPath = args["musicPath"] as? String
     let musicStartSec = max(0.0, (args["musicStartSec"] as? NSNumber)?.doubleValue ?? 0.0)
     let musicVolume = Float(min(max((args["musicVolume"] as? NSNumber)?.doubleValue ?? 0.78, 0.0), 1.0))
     let autoDucking = (args["autoDucking"] as? Bool) ?? true
     let enableSfx = (args["enableSfx"] as? Bool) ?? true
-    let saveToPhotos = (args["saveToPhotos"] as? Bool) ?? false
+    let clipAudioMuted = (args["clipAudioMuted"] as? Bool) ?? false
+    let musicMuted = (args["musicMuted"] as? Bool) ?? false
+    let sfxMuted = (args["sfxMuted"] as? Bool) ?? false
 
-    // Target render size (even dimensions for hardware H.264/HEVC)
-    let is4K = (resolution == "4k")
+    // Preview uses fast 720p proxy for buttery 60fps real-time scrubbing; Export uses full 1080p/4K!
+    let is4K = !isPreview && (resolution == "4k")
     let renderSize: CGSize
-    switch aspectRatio {
-    case "16:9":
-      renderSize = is4K ? CGSize(width: 3840, height: 2160) : CGSize(width: 1920, height: 1080)
-    case "2.39:1":
-      renderSize = is4K ? CGSize(width: 3840, height: 1608) : CGSize(width: 1920, height: 804)
-    case "4:5":
-      renderSize = is4K ? CGSize(width: 2160, height: 2700) : CGSize(width: 1080, height: 1350)
-    default: // 9:16 Reels / TikTok
-      renderSize = is4K ? CGSize(width: 2160, height: 3840) : CGSize(width: 1080, height: 1920)
+    if isPreview {
+      switch aspectRatio {
+      case "16:9": renderSize = CGSize(width: 960, height: 540)
+      case "2.39:1": renderSize = CGSize(width: 960, height: 402)
+      case "4:5": renderSize = CGSize(width: 576, height: 720)
+      default: renderSize = CGSize(width: 540, height: 960)
+      }
+    } else {
+      switch aspectRatio {
+      case "16:9": renderSize = is4K ? CGSize(width: 3840, height: 2160) : CGSize(width: 1920, height: 1080)
+      case "2.39:1": renderSize = is4K ? CGSize(width: 3840, height: 1608) : CGSize(width: 1920, height: 804)
+      case "4:5": renderSize = is4K ? CGSize(width: 2160, height: 2700) : CGSize(width: 1080, height: 1350)
+      default: renderSize = is4K ? CGSize(width: 2160, height: 3840) : CGSize(width: 1080, height: 1920)
+      }
     }
+
+    let composition = AVMutableComposition()
+    guard let compVideo = composition.addMutableTrack(
+      withMediaType: .video,
+      preferredTrackID: kCMPersistentTrackID_Invalid
+    ) else { return nil }
+    compVideo.preferredTransform = .identity
+
+    let compClipAudio = composition.addMutableTrack(
+      withMediaType: .audio,
+      preferredTrackID: kCMPersistentTrackID_Invalid
+    )
+
+    var segments = [SegmentMeta]()
+    var audioMixParams = [AVMutableAudioMixInputParameters]()
+    let clipAudioParams = compClipAudio.map { AVMutableAudioMixInputParameters(track: $0) }
+    var clipAudioInserted = false
+    var dialogueRanges = [(start: Double, end: Double)]()
+    var cursor = CMTime.zero
+
+    for clip in clipDicts {
+      guard let path = clip["path"] as? String else { continue }
+      let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+      guard let srcVideo = asset.tracks(withMediaType: .video).first else { continue }
+      let assetDur = CMTimeGetSeconds(asset.duration)
+      guard assetDur > 0.1 else { continue }
+
+      let srcStart = min(max(0.0, (clip["sourceStart"] as? NSNumber)?.doubleValue ?? 0.0), max(0.0, assetDur - 0.15))
+      let requestedEnd = (clip["sourceEnd"] as? NSNumber)?.doubleValue ?? assetDur
+      let srcEnd = min(assetDur, max(srcStart + 0.15, requestedEnd))
+      let srcDur = srcEnd - srcStart
+      let speed = min(max((clip["speed"] as? NSNumber)?.doubleValue ?? 1.0, 0.25), 4.0)
+      let clipMuted = (clip["muted"] as? Bool) ?? false
+      let vol: Float = (clipAudioMuted || clipMuted)
+        ? 0.0
+        : Float(min(max((clip["volume"] as? NSNumber)?.doubleValue ?? 0.65, 0.0), 2.0))
+      let transition = (clip["transition"] as? String) ?? "hard_cut"
+      let transDur = min(max((clip["transitionDuration"] as? NSNumber)?.doubleValue ?? 0.25, 0.10), 0.85)
+      let hasDialogue = (clip["hasDialogue"] as? Bool) ?? false
+      let isDropCue = (clip["isDropCue"] as? Bool) ?? false
+
+      let srcRange = CMTimeRange(
+        start: CMTime(seconds: srcStart, preferredTimescale: 600),
+        duration: CMTime(seconds: srcDur, preferredTimescale: 600)
+      )
+      let segStartSec = CMTimeGetSeconds(cursor)
+      let scaledDurSec = max(0.15, srcDur / speed)
+      let scaledDur = CMTime(seconds: scaledDurSec, preferredTimescale: 600)
+
+      do {
+        try compVideo.insertTimeRange(srcRange, of: srcVideo, at: cursor)
+        if abs(speed - 1.0) > 0.02 {
+          compVideo.scaleTimeRange(CMTimeRange(start: cursor, duration: srcRange.duration), toDuration: scaledDur)
+        }
+        if vol > 0.005,
+           let dstAudio = compClipAudio,
+           let srcAudio = asset.tracks(withMediaType: .audio).first,
+           (try? dstAudio.insertTimeRange(srcRange, of: srcAudio, at: cursor)) != nil {
+          clipAudioInserted = true
+          if abs(speed - 1.0) > 0.02 {
+            dstAudio.scaleTimeRange(CMTimeRange(start: cursor, duration: srcRange.duration), toDuration: scaledDur)
+          }
+          let fade = min(0.16, scaledDurSec * 0.22)
+          clipAudioParams?.setVolumeRamp(
+            fromStartVolume: 0.0,
+            toEndVolume: vol,
+            timeRange: CMTimeRange(start: cursor, duration: CMTime(seconds: fade, preferredTimescale: 600))
+          )
+          let tailOffset = max(fade + 0.02, scaledDurSec - fade)
+          let tailStart = CMTimeAdd(cursor, CMTime(seconds: tailOffset, preferredTimescale: 600))
+          let tailDur = max(0.02, scaledDurSec - tailOffset)
+          clipAudioParams?.setVolumeRamp(
+            fromStartVolume: vol,
+            toEndVolume: 0.0,
+            timeRange: CMTimeRange(start: tailStart, duration: CMTime(seconds: tailDur, preferredTimescale: 600))
+          )
+        }
+
+        let segEndSec = segStartSec + scaledDurSec
+        segments.append(SegmentMeta(
+          timelineStart: segStartSec,
+          timelineEnd: segEndSec,
+          orientation: Self.cgOrientation(from: srcVideo.preferredTransform),
+          transition: transition,
+          transitionDuration: transDur,
+          isDropCue: isDropCue,
+          scale: min(max((clip["scale"] as? NSNumber)?.doubleValue ?? 1.0, 1.0), 2.5),
+          rotationDeg: min(max((clip["rotationDeg"] as? NSNumber)?.doubleValue ?? 0.0, -180.0), 180.0),
+          flipH: (clip["flipH"] as? Bool) ?? false,
+          exposure: min(max((clip["exposure"] as? NSNumber)?.doubleValue ?? 0.0, -2.0), 2.0),
+          contrast: min(max((clip["contrast"] as? NSNumber)?.doubleValue ?? 0.0, -0.5), 0.5),
+          saturation: min(max((clip["saturation"] as? NSNumber)?.doubleValue ?? 0.0, -1.0), 1.0),
+          temperature: min(max((clip["temperature"] as? NSNumber)?.doubleValue ?? 0.0, -1.0), 1.0),
+          tint: min(max((clip["tint"] as? NSNumber)?.doubleValue ?? 0.0, -1.0), 1.0),
+          highlights: min(max((clip["highlights"] as? NSNumber)?.doubleValue ?? 0.0, -1.0), 1.0),
+          shadows: min(max((clip["shadows"] as? NSNumber)?.doubleValue ?? 0.0, -1.0), 1.0),
+          lift: min(max((clip["lift"] as? NSNumber)?.doubleValue ?? 0.0, -0.25), 0.25),
+          gamma: min(max((clip["gamma"] as? NSNumber)?.doubleValue ?? 0.0, -0.4), 0.4),
+          gain: min(max((clip["gain"] as? NSNumber)?.doubleValue ?? 0.0, -0.4), 0.4),
+          sharpen: min(max((clip["sharpen"] as? NSNumber)?.doubleValue ?? 0.0, 0.0), 1.0),
+          lutPreset: (clip["lutPreset"] as? String) ?? "none"
+        ))
+        if hasDialogue && vol > 0.08 {
+          dialogueRanges.append((start: segStartSec, end: segEndSec))
+        }
+        cursor = CMTimeAdd(cursor, scaledDur)
+      } catch {
+        continue
+      }
+    }
+
+    let totalDurationSec = CMTimeGetSeconds(cursor)
+    guard totalDurationSec > 0.15 && !segments.isEmpty else { return nil }
+
+    if clipAudioInserted, let cap = clipAudioParams {
+      audioMixParams.append(cap)
+    } else if let empty = compClipAudio {
+      composition.removeTrack(empty)
+    }
+
+    // Track A1: Music with non-overlapping Auto-Ducking
+    if !musicMuted, let mPath = musicPath, !mPath.isEmpty, musicVolume > 0.01 {
+      let mAsset = AVURLAsset(url: URL(fileURLWithPath: mPath))
+      if let srcMusic = mAsset.tracks(withMediaType: .audio).first,
+         let compMusic = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+        let mDur = CMTimeGetSeconds(mAsset.duration)
+        let mStart = min(musicStartSec, max(0.0, mDur - 1.0))
+        let avail = max(0.1, mDur - mStart)
+        let useDur = min(totalDurationSec, avail)
+        let mRange = CMTimeRange(
+          start: CMTime(seconds: mStart, preferredTimescale: 600),
+          duration: CMTime(seconds: useDur, preferredTimescale: 600)
+        )
+        if (try? compMusic.insertTimeRange(mRange, of: srcMusic, at: .zero)) != nil {
+          let mParams = AVMutableAudioMixInputParameters(track: compMusic)
+          let fadeIn = min(0.65, useDur * 0.2)
+          let fadeOut = min(1.8, useDur * 0.28)
+          let fadeOutStart = max(fadeIn + 0.1, useDur - fadeOut)
+
+          mParams.setVolume(musicVolume, at: .zero)
+          mParams.setVolumeRamp(
+            fromStartVolume: 0.0,
+            toEndVolume: musicVolume,
+            timeRange: CMTimeRange(start: .zero, duration: CMTime(seconds: fadeIn, preferredTimescale: 600))
+          )
+          if autoDucking && !dialogueRanges.isEmpty {
+            var merged = [(start: Double, end: Double)]()
+            for r in dialogueRanges.sorted(by: { $0.start < $1.start }) {
+              if let last = merged.last, r.start <= last.end + 0.50 {
+                merged[merged.count - 1].end = max(last.end, r.end)
+              } else {
+                merged.append(r)
+              }
+            }
+            let ducked = musicVolume * 0.30
+            for d in merged {
+              let dStart = max(fadeIn + 0.05, d.start)
+              let dEnd = min(fadeOutStart - 0.05, d.end)
+              guard dEnd > dStart + 0.65 else { continue }
+              mParams.setVolumeRamp(
+                fromStartVolume: musicVolume,
+                toEndVolume: ducked,
+                timeRange: CMTimeRange(start: CMTime(seconds: dStart, preferredTimescale: 600), duration: CMTime(seconds: 0.25, preferredTimescale: 600))
+              )
+              mParams.setVolumeRamp(
+                fromStartVolume: ducked,
+                toEndVolume: musicVolume,
+                timeRange: CMTimeRange(start: CMTime(seconds: dEnd - 0.30, preferredTimescale: 600), duration: CMTime(seconds: 0.30, preferredTimescale: 600))
+              )
+            }
+          }
+          mParams.setVolumeRamp(
+            fromStartVolume: musicVolume,
+            toEndVolume: 0.0,
+            timeRange: CMTimeRange(start: CMTime(seconds: fadeOutStart, preferredTimescale: 600), duration: CMTime(seconds: max(0.05, useDur - fadeOutStart), preferredTimescale: 600))
+          )
+          audioMixParams.append(mParams)
+        } else {
+          composition.removeTrack(compMusic)
+        }
+      }
+    }
+
+    // Track A2: Cinema SFX
+    if enableSfx && !sfxMuted {
+      let sfx = Self.ensureCinemaSfxFiles()
+      if let compSfx = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+        var sfxInserted = false
+        var sfxCursorEnd = 0.0
+        for seg in segments {
+          if seg.isDropCue, let riserURL = sfx.riser, seg.timelineStart >= 1.3 {
+            let rAsset = AVURLAsset(url: riserURL)
+            if let rTrack = rAsset.tracks(withMediaType: .audio).first {
+              let atSec = max(sfxCursorEnd, seg.timelineStart - 1.45)
+              let dur = min(1.5, CMTimeGetSeconds(rAsset.duration))
+              if atSec + dur <= totalDurationSec,
+                 (try? compSfx.insertTimeRange(
+                   CMTimeRange(start: .zero, duration: CMTime(seconds: dur, preferredTimescale: 600)),
+                   of: rTrack,
+                   at: CMTime(seconds: atSec, preferredTimescale: 600)
+                 )) != nil {
+                sfxCursorEnd = atSec + dur + 0.05
+                sfxInserted = true
+              }
+            }
+          } else if seg.transition == "flash" || seg.transition == "dissolve" || seg.transition == "zoom_in",
+                    let whooshURL = sfx.whoosh,
+                    seg.timelineStart > max(0.5, sfxCursorEnd + 0.2) {
+            let wAsset = AVURLAsset(url: whooshURL)
+            if let wTrack = wAsset.tracks(withMediaType: .audio).first {
+              let atSec = max(sfxCursorEnd, seg.timelineStart - 0.22)
+              let dur = min(0.5, CMTimeGetSeconds(wAsset.duration))
+              if atSec + dur <= totalDurationSec,
+                 (try? compSfx.insertTimeRange(
+                   CMTimeRange(start: .zero, duration: CMTime(seconds: dur, preferredTimescale: 600)),
+                   of: wTrack,
+                   at: CMTime(seconds: atSec, preferredTimescale: 600)
+                 )) != nil {
+                sfxCursorEnd = atSec + dur + 0.15
+                sfxInserted = true
+              }
+            }
+          }
+        }
+        if sfxInserted {
+          let sParams = AVMutableAudioMixInputParameters(track: compSfx)
+          sParams.setVolume(0.42, at: .zero)
+          audioMixParams.append(sParams)
+        } else {
+          composition.removeTrack(compSfx)
+        }
+      }
+    }
+
+    let titleCI = Self.renderTitleOverlay(size: renderSize, title: titleText, subtitle: titleSubtitle, style: titleStyle)
+    let targetRect = CGRect(origin: .zero, size: renderSize)
+    let fallbackSeg = segments[segments.count - 1]
+
+    let videoComp = AVMutableVideoComposition(asset: composition) { request in
+      let tSec = CMTimeGetSeconds(request.compositionTime)
+      let seg = segments.first(where: { tSec >= $0.timelineStart && tSec < $0.timelineEnd }) ?? fallbackSeg
+      let localIn = tSec - seg.timelineStart
+      let localOut = seg.timelineEnd - tSec
+
+      var img = request.sourceImage.oriented(seg.orientation)
+      if img.extent.origin != .zero {
+        img = img.transformed(by: CGAffineTransform(translationX: -img.extent.origin.x, y: -img.extent.origin.y))
+      }
+
+      // Aspect-Fill + Premiere Pro Scale/Zoom, Rotation, FlipH, & Zoom-In Transition!
+      let srcW = max(1.0, img.extent.width)
+      let srcH = max(1.0, img.extent.height)
+      var extraZoom = CGFloat(seg.scale)
+      if seg.transition == "zoom_in" && localIn < seg.transitionDuration && seg.timelineStart > 0.05 {
+        let p = max(0.0, min(1.0, localIn / seg.transitionDuration))
+        let ease = 1.0 - pow(1.0 - p, 3.0)
+        extraZoom *= CGFloat(1.0 + (1.0 - ease) * 0.24)
+      }
+      let baseScale = max(renderSize.width / srcW, renderSize.height / srcH) * extraZoom
+
+      // Transform around center of source image -> place at center of targetRect
+      var tx = CGAffineTransform(translationX: -srcW * 0.5, y: -srcH * 0.5)
+      if seg.flipH {
+        tx = tx.concatenating(CGAffineTransform(scaleX: -1.0, y: 1.0))
+      }
+      if abs(seg.rotationDeg) > 0.1 {
+        tx = tx.concatenating(CGAffineTransform(rotationAngle: CGFloat(-seg.rotationDeg * Double.pi / 180.0)))
+      }
+      tx = tx.concatenating(CGAffineTransform(scaleX: baseScale, y: baseScale))
+      tx = tx.concatenating(CGAffineTransform(translationX: renderSize.width * 0.5, y: renderSize.height * 0.5))
+      img = img.transformed(by: tx).cropped(to: targetRect)
+
+      // DaVinci Resolve Primary Color Grading (per-clip!)
+      if abs(seg.exposure) > 0.01 {
+        img = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: seg.exposure]).cropped(to: targetRect)
+      }
+      if abs(seg.temperature) > 0.01 || abs(seg.tint) > 0.01 {
+        let targetK = 6500.0 - seg.temperature * 2200.0
+        let targetTint = seg.tint * 65.0
+        img = img.applyingFilter("CITemperatureAndTint", parameters: [
+          "inputNeutral": CIVector(x: 6500, y: 0),
+          "inputTargetNeutral": CIVector(x: CGFloat(targetK), y: CGFloat(targetTint)),
+        ]).cropped(to: targetRect)
+      }
+      if abs(seg.highlights) > 0.01 || abs(seg.shadows) > 0.01 {
+        img = img.applyingFilter("CIHighlightShadowAdjust", parameters: [
+          "inputHighlightAmount": 1.0 - max(0.0, -seg.highlights * 0.65) + max(0.0, seg.highlights * 0.2),
+          "inputShadowAmount": seg.shadows * 0.65,
+        ]).cropped(to: targetRect)
+      }
+      // DaVinci Lift / Gain + Contrast / Saturation
+      if abs(seg.lift) > 0.005 || abs(seg.gain) > 0.005 {
+        let g = CGFloat(1.0 + seg.gain)
+        let l = CGFloat(seg.lift)
+        img = img.applyingFilter("CIColorMatrix", parameters: [
+          "inputRVector": CIVector(x: g, y: 0, z: 0, w: 0),
+          "inputGVector": CIVector(x: 0, y: g, z: 0, w: 0),
+          "inputBVector": CIVector(x: 0, y: 0, z: g, w: 0),
+          "inputBiasVector": CIVector(x: l, y: l, z: l, w: 0),
+        ]).cropped(to: targetRect)
+      }
+      if abs(seg.gamma) > 0.01 {
+        let power = max(0.45, min(2.2, 1.0 - seg.gamma * 0.75))
+        img = img.applyingFilter("CIGammaAdjust", parameters: ["inputPower": power]).cropped(to: targetRect)
+      }
+      let totalContrast = 1.0 + seg.contrast * 0.55 + cinemaContrast * 0.14
+      let totalSat = max(0.0, 1.0 + seg.saturation + cinemaContrast * 0.04)
+      if abs(totalContrast - 1.0) > 0.01 || abs(totalSat - 1.0) > 0.01 {
+        img = img.applyingFilter("CIColorControls", parameters: [
+          kCIInputContrastKey: totalContrast,
+          kCIInputSaturationKey: totalSat,
+        ]).cropped(to: targetRect)
+      }
+      if seg.sharpen > 0.02 {
+        img = img.applyingFilter("CISharpenLuminance", parameters: [
+          kCIInputSharpnessKey: seg.sharpen * 0.75,
+        ]).cropped(to: targetRect)
+      }
+
+      // Per-clip LUT or Global Cinema LUT Look
+      let activeLut = (seg.lutPreset != "none") ? seg.lutPreset : globalLut
+      if activeLut != "none" {
+        img = Self.applyDaVinciLook(activeLut, to: img).cropped(to: targetRect)
+      }
+
+      // Global Vignette & Film Grain
+      if vignette > 0.01 {
+        img = img.applyingFilter("CIVignette", parameters: [
+          kCIInputIntensityKey: vignette * 1.15,
+          kCIInputRadiusKey: max(renderSize.width, renderSize.height) * 0.72,
+        ]).cropped(to: targetRect)
+      }
+      if filmGrain > 0.01, let noise = CIFilter(name: "CIRandomGenerator")?.outputImage {
+        let shiftX = CGFloat((Int(tSec * 240.0) * 73) % 512)
+        let shiftY = CGFloat((Int(tSec * 240.0) * 131) % 512)
+        let monoGrain = noise
+          .transformed(by: CGAffineTransform(translationX: shiftX, y: shiftY))
+          .cropped(to: targetRect)
+          .applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 0.25, y: 0.25, z: 0.25, w: 0),
+            "inputGVector": CIVector(x: 0.25, y: 0.25, z: 0.25, w: 0),
+            "inputBVector": CIVector(x: 0.25, y: 0.25, z: 0.25, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(filmGrain * 0.09)),
+          ])
+        img = monoGrain.applyingFilter("CIOverlayBlendMode", parameters: [kCIInputBackgroundImageKey: img]).cropped(to: targetRect)
+      }
+
+      // Clip Transitions
+      if seg.transition == "dip_black" || seg.transition == "dissolve" {
+        let fadeDur = seg.transitionDuration
+        var mult = 1.0
+        if localIn < fadeDur && seg.timelineStart > 0.05 {
+          mult = min(mult, max(0.0, localIn / fadeDur))
+        }
+        if localOut < fadeDur && seg.timelineEnd < totalDurationSec - 0.05 {
+          mult = min(mult, max(0.0, localOut / fadeDur))
+        }
+        if mult < 0.999 {
+          img = img.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: CGFloat(mult), y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: CGFloat(mult), z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(mult), w: 0),
+          ]).cropped(to: targetRect)
+        }
+      } else if seg.transition == "flash" && localIn < seg.transitionDuration && seg.timelineStart > 0.05 {
+        let flashAmt = max(0.0, 1.0 - localIn / seg.transitionDuration) * 0.58
+        let whiteFlash = CIImage(color: CIColor(red: 1.0, green: 0.96, blue: 0.88, alpha: CGFloat(flashAmt))).cropped(to: targetRect)
+        img = whiteFlash.composited(over: img).cropped(to: targetRect)
+      }
+
+      // Smooth Opening / Closing Master Fade
+      var masterFade = 1.0
+      if tSec < 0.30 {
+        masterFade = max(0.0, tSec / 0.30)
+      } else if totalDurationSec - tSec < 0.65 {
+        masterFade = max(0.0, (totalDurationSec - tSec) / 0.65)
+      }
+      if masterFade < 0.999 {
+        img = img.applyingFilter("CIColorMatrix", parameters: [
+          "inputRVector": CIVector(x: CGFloat(masterFade), y: 0, z: 0, w: 0),
+          "inputGVector": CIVector(x: 0, y: CGFloat(masterFade), z: 0, w: 0),
+          "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(masterFade), w: 0),
+        ]).cropped(to: targetRect)
+      }
+
+      // 2.39:1 Letterbox Bars
+      if letterbox {
+        let barH = floor(renderSize.height * (aspectRatio == "9:16" ? 0.11 : 0.125))
+        let black = CIImage(color: .black)
+        let topBar = black.cropped(to: CGRect(x: 0, y: renderSize.height - barH, width: renderSize.width, height: barH))
+        let botBar = black.cropped(to: CGRect(x: 0, y: 0, width: renderSize.width, height: barH))
+        img = topBar.composited(over: botBar.composited(over: img)).cropped(to: targetRect)
+      }
+
+      // Track T1: Title / Lower Third Overlay positioned cleanly at [titleStartSec .. titleEndSec]
+      let effEnd = min(titleEndSec, totalDurationSec - 0.1)
+      if let titleImg = titleCI, tSec >= titleStartSec && tSec <= effEnd {
+        let fadeIn = min(1.0, max(0.0, (tSec - titleStartSec) / 0.35))
+        let fadeOut = min(1.0, max(0.0, (effEnd - tSec) / 0.45))
+        let alpha = CGFloat(min(fadeIn, fadeOut))
+        if alpha > 0.01 {
+          let fadedTitle = titleImg.applyingFilter("CIColorMatrix", parameters: [
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha),
+          ])
+          img = fadedTitle.composited(over: img).cropped(to: targetRect)
+        }
+      }
+
+      request.finish(with: img, context: Self.sharedCIContext)
+    }
+
+    videoComp.renderSize = renderSize
+    videoComp.frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
+    if colorProfile == "p3" {
+      videoComp.colorPrimaries = AVVideoColorPrimaries_P3_D65
+      videoComp.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
+      videoComp.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+    } else {
+      videoComp.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
+      videoComp.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
+      videoComp.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+    }
+
+    var mix: AVAudioMix?
+    if !audioMixParams.isEmpty {
+      let m = AVMutableAudioMix()
+      m.inputParameters = audioMixParams
+      mix = m
+    }
+
+    return BuiltComposition(
+      composition: composition,
+      videoComposition: videoComp,
+      audioMix: mix,
+      totalDuration: totalDurationSec,
+      renderSize: renderSize,
+      fps: fps
+    )
+  }
+
+  // MARK: - Full Master Export
+
+  private func renderTimeline(args: [String: Any], result: @escaping FlutterResult) {
+    let saveToPhotos = (args["saveToPhotos"] as? Bool) ?? false
 
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self = self else { return }
-
-      let composition = AVMutableComposition()
-      guard let compVideo = composition.addMutableTrack(
-        withMediaType: .video,
-        preferredTrackID: kCMPersistentTrackID_Invalid
-      ) else {
+      guard let built = Self.buildComposition(args: args, isPreview: false) else {
         DispatchQueue.main.async {
-          result(FlutterError(code: "comp_failed", message: "Gagal membuat komposisi video.", details: nil))
+          result(FlutterError(code: "empty_timeline", message: "Timeline kosong — tambahkan minimal 1 klip video.", details: nil))
         }
         return
-      }
-      compVideo.preferredTransform = .identity
-
-      let compClipAudio = composition.addMutableTrack(
-        withMediaType: .audio,
-        preferredTrackID: kCMPersistentTrackID_Invalid
-      )
-
-      var segments = [RenderedSegmentMeta]()
-      var audioMixParams = [AVMutableAudioMixInputParameters]()
-      let clipAudioParams = compClipAudio.map { AVMutableAudioMixInputParameters(track: $0) }
-      var clipAudioInserted = false
-      var dialogueRanges = [(start: Double, end: Double)]()
-      var cursor = CMTime.zero
-
-      for clip in clipDicts {
-        guard let path = clip["path"] as? String else { continue }
-        let url = URL(fileURLWithPath: path)
-        let asset = AVURLAsset(url: url)
-        guard let srcVideo = asset.tracks(withMediaType: .video).first else { continue }
-
-        let assetDur = CMTimeGetSeconds(asset.duration)
-        guard assetDur > 0.1 else { continue }
-
-        let srcStart = min(max(0.0, (clip["sourceStart"] as? NSNumber)?.doubleValue ?? 0.0), max(0.0, assetDur - 0.15))
-        let requestedEnd = (clip["sourceEnd"] as? NSNumber)?.doubleValue ?? assetDur
-        let srcEnd = min(assetDur, max(srcStart + 0.15, requestedEnd))
-        let srcDur = srcEnd - srcStart
-        let speed = min(max((clip["speed"] as? NSNumber)?.doubleValue ?? 1.0, 0.35), 2.5)
-        let vol = Float(min(max((clip["volume"] as? NSNumber)?.doubleValue ?? 0.65, 0.0), 1.5))
-        let transition = (clip["transition"] as? String) ?? "hard_cut"
-        let hasDialogue = (clip["hasDialogue"] as? Bool) ?? false
-        let isDropCue = (clip["isDropCue"] as? Bool) ?? false
-
-        let srcRange = CMTimeRange(
-          start: CMTime(seconds: srcStart, preferredTimescale: 600),
-          duration: CMTime(seconds: srcDur, preferredTimescale: 600)
-        )
-        let segStartSec = CMTimeGetSeconds(cursor)
-        let scaledDurSec = max(0.15, srcDur / speed)
-        let scaledDur = CMTime(seconds: scaledDurSec, preferredTimescale: 600)
-
-        do {
-          try compVideo.insertTimeRange(srcRange, of: srcVideo, at: cursor)
-          if abs(speed - 1.0) > 0.02 {
-            compVideo.scaleTimeRange(CMTimeRange(start: cursor, duration: srcRange.duration), toDuration: scaledDur)
-          }
-          if let dstAudio = compClipAudio,
-             let srcAudio = asset.tracks(withMediaType: .audio).first,
-             (try? dstAudio.insertTimeRange(srcRange, of: srcAudio, at: cursor)) != nil {
-            clipAudioInserted = true
-            if abs(speed - 1.0) > 0.02 {
-              dstAudio.scaleTimeRange(CMTimeRange(start: cursor, duration: srcRange.duration), toDuration: scaledDur)
-            }
-            // Smooth non-overlapping J/L-cut fade-in & fade-out ramp on original clip audio
-            let fade = min(0.18, scaledDurSec * 0.22)
-            clipAudioParams?.setVolumeRamp(
-              fromStartVolume: 0.0,
-              toEndVolume: vol,
-              timeRange: CMTimeRange(start: cursor, duration: CMTime(seconds: fade, preferredTimescale: 600))
-            )
-            let tailStart = CMTimeAdd(cursor, CMTime(seconds: max(fade + 0.02, scaledDurSec - fade), preferredTimescale: 600))
-            let tailDur = max(0.02, scaledDurSec - max(fade + 0.02, scaledDurSec - fade))
-            clipAudioParams?.setVolumeRamp(
-              fromStartVolume: vol,
-              toEndVolume: 0.0,
-              timeRange: CMTimeRange(start: tailStart, duration: CMTime(seconds: tailDur, preferredTimescale: 600))
-            )
-          }
-
-          let segEndSec = segStartSec + scaledDurSec
-          segments.append(RenderedSegmentMeta(
-            timelineStart: segStartSec,
-            timelineEnd: segEndSec,
-            orientation: Self.cgOrientation(from: srcVideo.preferredTransform),
-            transition: transition,
-            isDropCue: isDropCue
-          ))
-          if hasDialogue && vol > 0.08 {
-            dialogueRanges.append((start: segStartSec, end: segEndSec))
-          }
-          cursor = CMTimeAdd(cursor, scaledDur)
-        } catch {
-          continue
-        }
-      }
-
-      let totalDurationSec = CMTimeGetSeconds(cursor)
-      guard totalDurationSec > 0.15 && !segments.isEmpty else {
-        DispatchQueue.main.async {
-          result(FlutterError(code: "empty_timeline", message: "Tidak ada klip valid yang dapat dirender.", details: nil))
-        }
-        return
-      }
-
-      if clipAudioInserted, let cap = clipAudioParams {
-        audioMixParams.append(cap)
-      } else if let emptyClipAudio = compClipAudio {
-        // Never leave an empty audio track inside AVMutableComposition (causes -11800 on iOS!)
-        composition.removeTrack(emptyClipAudio)
-      }
-
-      // Track 2: Music Track with Smooth Fade + Non-Overlapping Auto-Ducking (-10 dB on dialogue clips!)
-      if let mPath = musicPath, !mPath.isEmpty, musicVolume > 0.01 {
-        let mAsset = AVURLAsset(url: URL(fileURLWithPath: mPath))
-        if let srcMusic = mAsset.tracks(withMediaType: .audio).first,
-           let compMusic = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-          let mDur = CMTimeGetSeconds(mAsset.duration)
-          let mStart = min(musicStartSec, max(0.0, mDur - 1.0))
-          let avail = max(0.1, mDur - mStart)
-          let useDur = min(totalDurationSec, avail)
-          let mRange = CMTimeRange(
-            start: CMTime(seconds: mStart, preferredTimescale: 600),
-            duration: CMTime(seconds: useDur, preferredTimescale: 600)
-          )
-          if (try? compMusic.insertTimeRange(mRange, of: srcMusic, at: .zero)) != nil {
-            let mParams = AVMutableAudioMixInputParameters(track: compMusic)
-            let fadeIn = min(0.65, useDur * 0.2)
-            let fadeOut = min(1.8, useDur * 0.28)
-            let fadeOutStart = max(fadeIn + 0.1, useDur - fadeOut)
-
-            mParams.setVolume(musicVolume, at: .zero)
-            mParams.setVolumeRamp(
-              fromStartVolume: 0.0,
-              toEndVolume: musicVolume,
-              timeRange: CMTimeRange(start: .zero, duration: CMTime(seconds: fadeIn, preferredTimescale: 600))
-            )
-            // Merge adjacent dialogue ranges & clamp strictly between fadeIn and fadeOutStart
-            // so AVAudioMix volume ramps NEVER overlap!
-            if autoDucking && !dialogueRanges.isEmpty {
-              var merged = [(start: Double, end: Double)]()
-              for r in dialogueRanges.sorted(by: { $0.start < $1.start }) {
-                if let last = merged.last, r.start <= last.end + 0.50 {
-                  merged[merged.count - 1].end = max(last.end, r.end)
-                } else {
-                  merged.append(r)
-                }
-              }
-              let ducked = musicVolume * 0.30 // ~ -10.5 dB
-              for d in merged {
-                let dStart = max(fadeIn + 0.05, d.start)
-                let dEnd = min(fadeOutStart - 0.05, d.end)
-                guard dEnd > dStart + 0.65 else { continue }
-                mParams.setVolumeRamp(
-                  fromStartVolume: musicVolume,
-                  toEndVolume: ducked,
-                  timeRange: CMTimeRange(
-                    start: CMTime(seconds: dStart, preferredTimescale: 600),
-                    duration: CMTime(seconds: 0.25, preferredTimescale: 600)
-                  )
-                )
-                mParams.setVolumeRamp(
-                  fromStartVolume: ducked,
-                  toEndVolume: musicVolume,
-                  timeRange: CMTimeRange(
-                    start: CMTime(seconds: dEnd - 0.30, preferredTimescale: 600),
-                    duration: CMTime(seconds: 0.30, preferredTimescale: 600)
-                  )
-                )
-              }
-            }
-            mParams.setVolumeRamp(
-              fromStartVolume: musicVolume,
-              toEndVolume: 0.0,
-              timeRange: CMTimeRange(
-                start: CMTime(seconds: fadeOutStart, preferredTimescale: 600),
-                duration: CMTime(seconds: max(0.05, useDur - fadeOutStart), preferredTimescale: 600)
-              )
-            )
-            audioMixParams.append(mParams)
-          } else {
-            composition.removeTrack(compMusic)
-          }
-        }
-      }
-
-      // Track 3: Offline Cinema SFX (Sub-Bass Drop Riser + Subtle Transition Whoosh)
-      if enableSfx {
-        let sfx = Self.ensureCinemaSfxFiles()
-        if let compSfx = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-          var sfxInserted = false
-          var sfxCursorEnd = 0.0
-          for seg in segments {
-            if seg.isDropCue, let riserURL = sfx.riser, seg.timelineStart >= 1.3 {
-              let rAsset = AVURLAsset(url: riserURL)
-              if let rTrack = rAsset.tracks(withMediaType: .audio).first {
-                let atSec = max(sfxCursorEnd, seg.timelineStart - 1.45)
-                let dur = min(1.5, CMTimeGetSeconds(rAsset.duration))
-                if atSec + dur <= totalDurationSec {
-                  if (try? compSfx.insertTimeRange(
-                    CMTimeRange(start: .zero, duration: CMTime(seconds: dur, preferredTimescale: 600)),
-                    of: rTrack,
-                    at: CMTime(seconds: atSec, preferredTimescale: 600)
-                  )) != nil {
-                    sfxCursorEnd = atSec + dur + 0.05
-                    sfxInserted = true
-                  }
-                }
-              }
-            } else if seg.transition == "flash" || seg.transition == "dissolve",
-                      let whooshURL = sfx.whoosh,
-                      seg.timelineStart > max(0.5, sfxCursorEnd + 0.2) {
-              let wAsset = AVURLAsset(url: whooshURL)
-              if let wTrack = wAsset.tracks(withMediaType: .audio).first {
-                let atSec = max(sfxCursorEnd, seg.timelineStart - 0.22)
-                let dur = min(0.5, CMTimeGetSeconds(wAsset.duration))
-                if atSec + dur <= totalDurationSec {
-                  if (try? compSfx.insertTimeRange(
-                    CMTimeRange(start: .zero, duration: CMTime(seconds: dur, preferredTimescale: 600)),
-                    of: wTrack,
-                    at: CMTime(seconds: atSec, preferredTimescale: 600)
-                  )) != nil {
-                    sfxCursorEnd = atSec + dur + 0.15
-                    sfxInserted = true
-                  }
-                }
-              }
-            }
-          }
-          if sfxInserted {
-            let sParams = AVMutableAudioMixInputParameters(track: compSfx)
-            sParams.setVolume(0.42, at: .zero)
-            audioMixParams.append(sParams)
-          } else {
-            composition.removeTrack(compSfx)
-          }
-        }
-      }
-
-      // Pre-render cinema opening title overlay once on CPU -> cached CIImage
-      let titleCI = Self.renderTitleOverlay(
-        size: renderSize,
-        title: titleText,
-        subtitle: titleSubtitle,
-        style: titleStyle
-      )
-      let targetRect = CGRect(origin: .zero, size: renderSize)
-
-      // GPU Video Composition with Orientation Normalization, Aspect-Fill, Transitions & Global Polish
-      let fallbackSeg = segments[segments.count - 1]
-      let videoComp = AVMutableVideoComposition(asset: composition) { request in
-        let tSec = CMTimeGetSeconds(request.compositionTime)
-        let seg = segments.first(where: { tSec >= $0.timelineStart && tSec < $0.timelineEnd })
-          ?? fallbackSeg
-
-        var img = request.sourceImage.oriented(seg.orientation)
-        let ext = img.extent
-        if ext.origin != .zero {
-          img = img.transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
-        }
-
-        // Aspect-Fill center crop to renderSize (never stretches!)
-        let srcW = max(1.0, img.extent.width)
-        let srcH = max(1.0, img.extent.height)
-        let scale = max(renderSize.width / srcW, renderSize.height / srcH)
-        img = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let scaledW = img.extent.width
-        let scaledH = img.extent.height
-        let dx = (renderSize.width - scaledW) * 0.5
-        let dy = (renderSize.height - scaledH) * 0.5
-        img = img.transformed(by: CGAffineTransform(translationX: dx, y: dy)).cropped(to: targetRect)
-
-        // Subtle global cinema contrast cohesion
-        if cinemaContrast > 0.01 {
-          img = img.applyingFilter(
-            "CIColorControls",
-            parameters: [
-              kCIInputContrastKey: 1.0 + cinemaContrast * 0.14,
-              kCIInputSaturationKey: 1.0 + cinemaContrast * 0.04,
-            ]
-          ).cropped(to: targetRect)
-        }
-
-        // Subtle vignette
-        if vignette > 0.01 {
-          img = img.applyingFilter(
-            "CIVignette",
-            parameters: [
-              kCIInputIntensityKey: vignette * 1.15,
-              kCIInputRadiusKey: max(renderSize.width, renderSize.height) * 0.72,
-            ]
-          ).cropped(to: targetRect)
-        }
-
-        // Authentic subtle film grain
-        if filmGrain > 0.01, let noise = CIFilter(name: "CIRandomGenerator")?.outputImage {
-          let shiftX = CGFloat((Int(tSec * 240.0) * 73) % 512)
-          let shiftY = CGFloat((Int(tSec * 240.0) * 131) % 512)
-          let monoGrain = noise
-            .transformed(by: CGAffineTransform(translationX: shiftX, y: shiftY))
-            .cropped(to: targetRect)
-            .applyingFilter(
-              "CIColorMatrix",
-              parameters: [
-                "inputRVector": CIVector(x: 0.25, y: 0.25, z: 0.25, w: 0),
-                "inputGVector": CIVector(x: 0.25, y: 0.25, z: 0.25, w: 0),
-                "inputBVector": CIVector(x: 0.25, y: 0.25, z: 0.25, w: 0),
-                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(filmGrain * 0.09)),
-              ]
-            )
-          img = monoGrain.applyingFilter(
-            "CIOverlayBlendMode",
-            parameters: [kCIInputBackgroundImageKey: img]
-          ).cropped(to: targetRect)
-        }
-
-        // Clip transitions (Dip-to-Black, Cross-Dissolve dip, Film Flash) + Global Opening/Ending Fade
-        let localIn = tSec - seg.timelineStart
-        let localOut = seg.timelineEnd - tSec
-        if seg.transition == "dip_black" || seg.transition == "dissolve" {
-          let fadeDur = (seg.transition == "dip_black") ? 0.28 : 0.16
-          var mult = 1.0
-          if localIn < fadeDur && seg.timelineStart > 0.05 {
-            mult = min(mult, max(0.0, localIn / fadeDur))
-          }
-          if localOut < fadeDur && seg.timelineEnd < totalDurationSec - 0.05 {
-            mult = min(mult, max(0.0, localOut / fadeDur))
-          }
-          if mult < 0.999 {
-            img = img.applyingFilter(
-              "CIColorMatrix",
-              parameters: [
-                "inputRVector": CIVector(x: CGFloat(mult), y: 0, z: 0, w: 0),
-                "inputGVector": CIVector(x: 0, y: CGFloat(mult), z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(mult), w: 0),
-              ]
-            ).cropped(to: targetRect)
-          }
-        } else if seg.transition == "flash" && localIn < 0.18 && seg.timelineStart > 0.05 {
-          let flashAmt = max(0.0, 1.0 - localIn / 0.18) * 0.55
-          let whiteFlash = CIImage(color: CIColor(red: 1.0, green: 0.96, blue: 0.88, alpha: CGFloat(flashAmt)))
-            .cropped(to: targetRect)
-          img = whiteFlash.composited(over: img).cropped(to: targetRect)
-        }
-
-        // Smooth opening fade-in (0.35s) & closing fade-out (0.75s)
-        var masterFade = 1.0
-        if tSec < 0.35 {
-          masterFade = max(0.0, tSec / 0.35)
-        } else if totalDurationSec - tSec < 0.75 {
-          masterFade = max(0.0, (totalDurationSec - tSec) / 0.75)
-        }
-        if masterFade < 0.999 {
-          img = img.applyingFilter(
-            "CIColorMatrix",
-            parameters: [
-              "inputRVector": CIVector(x: CGFloat(masterFade), y: 0, z: 0, w: 0),
-              "inputGVector": CIVector(x: 0, y: CGFloat(masterFade), z: 0, w: 0),
-              "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(masterFade), w: 0),
-            ]
-          ).cropped(to: targetRect)
-        }
-
-        // Optional 2.39:1 Anamorphic Cinema Letterbox Bars (on 16:9 / 9:16 frames)
-        if letterbox {
-          let barH = floor(renderSize.height * (aspectRatio == "9:16" ? 0.11 : 0.125))
-          let black = CIImage(color: .black)
-          let topBar = black.cropped(to: CGRect(x: 0, y: renderSize.height - barH, width: renderSize.width, height: barH))
-          let botBar = black.cropped(to: CGRect(x: 0, y: 0, width: renderSize.width, height: barH))
-          img = topBar.composited(over: botBar.composited(over: img)).cropped(to: targetRect)
-        }
-
-        // Opening Cinema Title Card (0.35s .. 3.4s with graceful fade-in/out)
-        if let titleImg = titleCI, tSec >= 0.25 && tSec <= min(3.6, totalDurationSec - 0.2) {
-          let fadeIn = min(1.0, max(0.0, (tSec - 0.25) / 0.45))
-          let fadeOut = min(1.0, max(0.0, (min(3.6, totalDurationSec - 0.2) - tSec) / 0.55))
-          let alpha = CGFloat(min(fadeIn, fadeOut))
-          if alpha > 0.01 {
-            let fadedTitle = titleImg.applyingFilter(
-              "CIColorMatrix",
-              parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha)]
-            )
-            img = fadedTitle.composited(over: img).cropped(to: targetRect)
-          }
-        }
-
-        request.finish(with: img, context: Self.sharedCIContext)
-      }
-
-      videoComp.renderSize = renderSize
-      videoComp.frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
-      if colorProfile == "p3" {
-        videoComp.colorPrimaries = AVVideoColorPrimaries_P3_D65
-        videoComp.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
-        videoComp.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
-      } else {
-        videoComp.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
-        videoComp.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
-        videoComp.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
       }
 
       let outDir = Self.docsSubdir("cinecut_exports")
       let outURL = outDir.appendingPathComponent("CINECUT_\(Int(Date().timeIntervalSince1970)).mp4")
       try? FileManager.default.removeItem(at: outURL)
 
-      let availablePresets = AVAssetExportSession.exportPresets(compatibleWith: composition)
-      let preset: String
-      if availablePresets.contains(AVAssetExportPresetHEVCHighestQuality) {
-        preset = AVAssetExportPresetHEVCHighestQuality
-      } else {
-        preset = AVAssetExportPresetHighestQuality
-      }
+      let availablePresets = AVAssetExportSession.exportPresets(compatibleWith: built.composition)
+      let preset = availablePresets.contains(AVAssetExportPresetHEVCHighestQuality)
+        ? AVAssetExportPresetHEVCHighestQuality
+        : AVAssetExportPresetHighestQuality
 
-      guard let exporter = AVAssetExportSession(asset: composition, presetName: preset) else {
+      guard let exporter = AVAssetExportSession(asset: built.composition, presetName: preset) else {
         DispatchQueue.main.async {
           result(FlutterError(code: "exporter_init", message: "Gagal inisialisasi AVAssetExportSession.", details: nil))
         }
@@ -1399,12 +1901,8 @@ import UniformTypeIdentifiers
       exporter.outputURL = outURL
       exporter.outputFileType = .mp4
       exporter.shouldOptimizeForNetworkUse = true
-      exporter.videoComposition = videoComp
-      if !audioMixParams.isEmpty {
-        let mix = AVMutableAudioMix()
-        mix.inputParameters = audioMixParams
-        exporter.audioMix = mix
-      }
+      exporter.videoComposition = built.videoComposition
+      exporter.audioMix = built.audioMix
 
       DispatchQueue.main.async {
         self.activeExportSession?.cancelExport()
@@ -1430,9 +1928,9 @@ import UniformTypeIdentifiers
             }
             result([
               "path": outURL.path,
-              "duration": totalDurationSec,
-              "width": Int(renderSize.width),
-              "height": Int(renderSize.height),
+              "duration": built.totalDuration,
+              "width": Int(built.renderSize.width),
+              "height": Int(built.renderSize.height),
             ])
           } else if exporter.status == .cancelled {
             result(FlutterError(code: "cancelled", message: "Render dibatalkan.", details: nil))
@@ -1543,9 +2041,7 @@ private final class CineCutMediaPicker: NSObject, PHPickerViewControllerDelegate
   private var pendingResult: FlutterResult?
 
   func pickVideos(from presenter: UIViewController, limit: Int, result: @escaping FlutterResult) {
-    if let old = pendingResult {
-      old([])
-    }
+    if let old = pendingResult { old([]) }
     pendingResult = result
     var config = PHPickerConfiguration(photoLibrary: .shared())
     config.filter = .videos

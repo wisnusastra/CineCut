@@ -145,4 +145,39 @@ void main() {
     expect(map!['conceptTitle'], equals('NIGHT RUN'));
     expect(map['recommendedFps'], equals(24));
   });
+
+  test('TimelineClip DaVinci Color & Premiere Transform flags and resets work', () {
+    const base = TimelineClip(
+      id: 't1',
+      sourceClipId: 'c1',
+      path: '/tmp/a.mov',
+      name: 'CLIP 1',
+      thumbPath: '',
+      sourceStart: 0.5,
+      sourceEnd: 4.5,
+      sourceDuration: 6.0,
+    );
+    expect(base.hasColorGrade, isFalse);
+    expect(base.hasTransform, isFalse);
+
+    final graded = base.copyWith(
+      exposure: 0.45,
+      lift: -0.05,
+      lutPreset: 'metro_teal',
+      scale: 1.35,
+      rotationDeg: 90.0,
+      flipH: true,
+    );
+    expect(graded.hasColorGrade, isTrue);
+    expect(graded.hasTransform, isTrue);
+    expect(graded.toNativeMap()['lutPreset'], equals('metro_teal'));
+    expect(graded.toNativeMap()['scale'], equals(1.35));
+
+    final resetC = graded.resetColor();
+    expect(resetC.hasColorGrade, isFalse);
+    expect(resetC.hasTransform, isTrue);
+
+    final resetT = resetC.resetTransform();
+    expect(resetT.hasTransform, isFalse);
+  });
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -9,18 +10,32 @@ import '../../data/native_engine_service.dart';
 import '../../data/second_brain_service.dart';
 import '../../domain/models/cinecut_models.dart';
 
+class _HistorySnapshot {
+  final List<TimelineClip> timeline;
+  final GlobalPolish polish;
+  const _HistorySnapshot(this.timeline, this.polish);
+}
+
 class CineCutState {
   final MusicAnalysis? music;
   final MusicBlueprint? blueprint;
   final List<AnalyzedClip> clips;
   final List<TimelineClip> timeline;
+  final String? selectedClipId;
   final String directorRationale;
   final bool lastCutByAi;
-  final String selectedVibe; // auto, moody, street, coffee, drop
+  final String selectedVibe;
   final String creativeBrief;
   final String conceptThemeHint;
   final GlobalPolish polish;
   final List<ExportedMaster> exports;
+
+  // NLE UI State
+  final bool showLiveScope;
+  final bool showSafeZones;
+  final double timelineZoom; // 0.6 .. 3.0 (pixels/sec multiplier)
+  final bool canUndo;
+  final bool canRedo;
 
   final bool busyMusic;
   final bool busyBlueprint;
@@ -40,6 +55,7 @@ class CineCutState {
     this.blueprint,
     this.clips = const [],
     this.timeline = const [],
+    this.selectedClipId,
     this.directorRationale = '',
     this.lastCutByAi = false,
     this.selectedVibe = 'auto',
@@ -47,6 +63,11 @@ class CineCutState {
     this.conceptThemeHint = '',
     this.polish = const GlobalPolish(),
     this.exports = const [],
+    this.showLiveScope = false,
+    this.showSafeZones = false,
+    this.timelineZoom = 1.0,
+    this.canUndo = false,
+    this.canRedo = false,
     this.busyMusic = false,
     this.busyBlueprint = false,
     this.busyImportingClips = false,
@@ -64,6 +85,19 @@ class CineCutState {
   double get totalTimelineDuration =>
       timeline.fold<double>(0.0, (sum, c) => sum + c.timelineDuration);
 
+  TimelineClip? get selectedClip {
+    if (selectedClipId == null) return null;
+    for (final c in timeline) {
+      if (c.id == selectedClipId) return c;
+    }
+    return null;
+  }
+
+  int get selectedClipIndex {
+    if (selectedClipId == null) return -1;
+    return timeline.indexWhere((c) => c.id == selectedClipId);
+  }
+
   CineCutState copyWith({
     MusicAnalysis? music,
     bool clearMusic = false,
@@ -71,6 +105,8 @@ class CineCutState {
     bool clearBlueprint = false,
     List<AnalyzedClip>? clips,
     List<TimelineClip>? timeline,
+    String? selectedClipId,
+    bool clearSelection = false,
     String? directorRationale,
     bool? lastCutByAi,
     String? selectedVibe,
@@ -78,6 +114,11 @@ class CineCutState {
     String? conceptThemeHint,
     GlobalPolish? polish,
     List<ExportedMaster>? exports,
+    bool? showLiveScope,
+    bool? showSafeZones,
+    double? timelineZoom,
+    bool? canUndo,
+    bool? canRedo,
     bool? busyMusic,
     bool? busyBlueprint,
     bool? busyImportingClips,
@@ -96,6 +137,8 @@ class CineCutState {
       blueprint: clearBlueprint ? null : (blueprint ?? this.blueprint),
       clips: clips ?? this.clips,
       timeline: timeline ?? this.timeline,
+      selectedClipId:
+          clearSelection ? null : (selectedClipId ?? this.selectedClipId),
       directorRationale: directorRationale ?? this.directorRationale,
       lastCutByAi: lastCutByAi ?? this.lastCutByAi,
       selectedVibe: selectedVibe ?? this.selectedVibe,
@@ -103,6 +146,11 @@ class CineCutState {
       conceptThemeHint: conceptThemeHint ?? this.conceptThemeHint,
       polish: polish ?? this.polish,
       exports: exports ?? this.exports,
+      showLiveScope: showLiveScope ?? this.showLiveScope,
+      showSafeZones: showSafeZones ?? this.showSafeZones,
+      timelineZoom: timelineZoom ?? this.timelineZoom,
+      canUndo: canUndo ?? this.canUndo,
+      canRedo: canRedo ?? this.canRedo,
       busyMusic: busyMusic ?? this.busyMusic,
       busyBlueprint: busyBlueprint ?? this.busyBlueprint,
       busyImportingClips: busyImportingClips ?? this.busyImportingClips,
@@ -141,15 +189,94 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
   static const _kColor = 'cinecut_default_color';
   static const _kDucking = 'cinecut_default_ducking';
   static const _kSfx = 'cinecut_default_sfx';
+  static const _maxHistory = 30;
 
   final NativeEngineService engine;
   final SecondBrainService brain;
+
+  final List<_HistorySnapshot> _undoStack = [];
+  final List<_HistorySnapshot> _redoStack = [];
+  Timer? _previewDebounce;
 
   CineCutNotifier({
     required this.engine,
     required this.brain,
   }) : super(const CineCutState()) {
     _hydrate();
+  }
+
+  @override
+  void dispose() {
+    _previewDebounce?.cancel();
+    super.dispose();
+  }
+
+  void _pushHistory() {
+    _undoStack.add(_HistorySnapshot(
+      List<TimelineClip>.from(state.timeline),
+      state.polish,
+    ));
+    if (_undoStack.length > _maxHistory) {
+      _undoStack.removeAt(0);
+    }
+    _redoStack.clear();
+  }
+
+  void undo() {
+    if (_undoStack.isEmpty) return;
+    _redoStack.add(_HistorySnapshot(
+      List<TimelineClip>.from(state.timeline),
+      state.polish,
+    ));
+    final prev = _undoStack.removeLast();
+    state = state.copyWith(
+      timeline: prev.timeline,
+      polish: prev.polish,
+      clearSelection: !prev.timeline.any((c) => c.id == state.selectedClipId),
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
+    schedulePreviewSync(immediate: true);
+  }
+
+  void redo() {
+    if (_redoStack.isEmpty) return;
+    _undoStack.add(_HistorySnapshot(
+      List<TimelineClip>.from(state.timeline),
+      state.polish,
+    ));
+    final next = _redoStack.removeLast();
+    state = state.copyWith(
+      timeline: next.timeline,
+      polish: next.polish,
+      clearSelection: !next.timeline.any((c) => c.id == state.selectedClipId),
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
+    schedulePreviewSync(immediate: true);
+  }
+
+  void schedulePreviewSync({bool immediate = false, double? seekTo}) {
+    _previewDebounce?.cancel();
+    if (immediate) {
+      _syncPreviewNow(seekTo: seekTo);
+      return;
+    }
+    _previewDebounce = Timer(const Duration(milliseconds: 110), () {
+      _syncPreviewNow(seekTo: seekTo);
+    });
+  }
+
+  Future<void> _syncPreviewNow({double? seekTo}) async {
+    await engine.updatePreview(
+      clips: state.timeline,
+      polish: state.polish,
+      musicPath: state.music?.path,
+      seekTo: seekTo,
+    );
+    if (state.showLiveScope && state.timeline.isNotEmpty) {
+      await engine.refreshLiveScope(seekTo ?? engine.playheadSec.value);
+    }
   }
 
   Future<void> _hydrate() async {
@@ -202,6 +329,7 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       enableSfx: enableSfx,
     );
     state = state.copyWith(polish: next);
+    schedulePreviewSync();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kAspect, next.aspectRatio);
     await prefs.setString(_kColor, next.colorProfile);
@@ -210,6 +338,28 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
   }
 
   void clearError() => state = state.copyWith(clearError: true);
+
+  void selectClip(String? id) {
+    state = id == null
+        ? state.copyWith(clearSelection: true)
+        : state.copyWith(selectedClipId: id);
+  }
+
+  void setTimelineZoom(double zoom) {
+    state = state.copyWith(timelineZoom: zoom.clamp(0.55, 3.2));
+  }
+
+  void toggleSafeZones() {
+    state = state.copyWith(showSafeZones: !state.showSafeZones);
+  }
+
+  Future<void> toggleLiveScope() async {
+    final next = !state.showLiveScope;
+    state = state.copyWith(showLiveScope: next);
+    if (next && state.timeline.isNotEmpty) {
+      await engine.refreshLiveScope(engine.playheadSec.value);
+    }
+  }
 
   void setConceptThemeHint(String text) =>
       state = state.copyWith(conceptThemeHint: text);
@@ -220,11 +370,169 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
   void setSelectedVibe(String vibe) =>
       state = state.copyWith(selectedVibe: vibe);
 
-  void updatePolish(GlobalPolish polish) =>
-      state = state.copyWith(polish: polish);
+  void updatePolish(GlobalPolish polish, {bool recordHistory = false}) {
+    if (recordHistory) _pushHistory();
+    state = state.copyWith(
+      polish: polish,
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
+    schedulePreviewSync();
+  }
 
   // --------------------------------------------------------------------------
-  // MUSIC LAB: IMPORT AUDIO / EXTRACT AUDIO FROM VIDEO + DSP + SHOT LIST
+  // PREMIERE PRO & DAVINCI RESOLVE NLE TIMELINE OPERATIONS
+  // --------------------------------------------------------------------------
+
+  /// Razor Split (`✂`): splits the clip sitting under [playheadSec] into 2 clips!
+  bool splitAtPlayhead(double playheadSec) {
+    if (state.timeline.isEmpty) return false;
+    var cursor = 0.0;
+    for (var i = 0; i < state.timeline.length; i++) {
+      final clip = state.timeline[i];
+      final dur = clip.timelineDuration;
+      final end = cursor + dur;
+      if (playheadSec > cursor + 0.20 && playheadSec < end - 0.20) {
+        final offsetTimeline = playheadSec - cursor;
+        final splitSource = (clip.sourceStart + offsetTimeline * clip.speed)
+            .clamp(clip.sourceStart + 0.18, clip.sourceEnd - 0.18);
+        if (splitSource <= clip.sourceStart + 0.15 ||
+            splitSource >= clip.sourceEnd - 0.15) {
+          return false;
+        }
+        _pushHistory();
+        final left = clip.copyWith(sourceEnd: splitSource);
+        final right = clip.copyWith(
+          id: 'split_${DateTime.now().microsecondsSinceEpoch}',
+          name: '${clip.name} B',
+          sourceStart: splitSource,
+          transition: 'hard_cut',
+          isDropCue: false,
+        );
+        final next = List<TimelineClip>.from(state.timeline);
+        next[i] = left;
+        next.insert(i + 1, right);
+        state = state.copyWith(
+          timeline: next,
+          selectedClipId: right.id,
+          canUndo: _undoStack.isNotEmpty,
+          canRedo: _redoStack.isNotEmpty,
+        );
+        schedulePreviewSync(immediate: true, seekTo: playheadSec);
+        return true;
+      }
+      cursor = end;
+    }
+    return false;
+  }
+
+  void duplicateSelectedClip() {
+    final idx = state.selectedClipIndex;
+    if (idx < 0) return;
+    _pushHistory();
+    final orig = state.timeline[idx];
+    final copy = orig.copyWith(
+      id: 'dup_${DateTime.now().microsecondsSinceEpoch}',
+      name: '${orig.name} Copy',
+      isDropCue: false,
+    );
+    final next = List<TimelineClip>.from(state.timeline)..insert(idx + 1, copy);
+    state = state.copyWith(
+      timeline: next,
+      selectedClipId: copy.id,
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
+    schedulePreviewSync(immediate: true);
+  }
+
+  /// DaVinci Resolve "Apply Grade to All Clips" — copies Primary Color + LUT to every clip!
+  void applyColorToAllClips(TimelineClip source) {
+    if (state.timeline.isEmpty) return;
+    _pushHistory();
+    final next = state.timeline
+        .map((c) => c.copyWith(
+              exposure: source.exposure,
+              contrast: source.contrast,
+              saturation: source.saturation,
+              temperature: source.temperature,
+              tint: source.tint,
+              highlights: source.highlights,
+              shadows: source.shadows,
+              lift: source.lift,
+              gamma: source.gamma,
+              gain: source.gain,
+              sharpen: source.sharpen,
+              lutPreset: source.lutPreset,
+            ))
+        .toList();
+    state = state.copyWith(
+      timeline: next,
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
+    schedulePreviewSync(immediate: true);
+  }
+
+  void updateTimelineClip(
+    TimelineClip updated, {
+    bool recordHistory = false,
+    bool immediatePreview = false,
+  }) {
+    if (recordHistory) _pushHistory();
+    state = state.copyWith(
+      timeline: state.timeline
+          .map((c) => c.id == updated.id ? updated : c)
+          .toList(),
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
+    schedulePreviewSync(immediate: immediatePreview);
+  }
+
+  void moveTimelineClip(int fromIndex, int toIndex) {
+    if (fromIndex < 0 ||
+        fromIndex >= state.timeline.length ||
+        toIndex < 0 ||
+        toIndex >= state.timeline.length ||
+        fromIndex == toIndex) {
+      return;
+    }
+    _pushHistory();
+    final list = List<TimelineClip>.from(state.timeline);
+    final item = list.removeAt(fromIndex);
+    list.insert(toIndex, item);
+    state = state.copyWith(
+      timeline: list,
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
+    schedulePreviewSync(immediate: true);
+  }
+
+  void removeTimelineClip(String id) {
+    _pushHistory();
+    final next = state.timeline.where((c) => c.id != id).toList();
+    state = state.copyWith(
+      timeline: next,
+      clearSelection: state.selectedClipId == id,
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
+    schedulePreviewSync(immediate: true);
+  }
+
+  /// Computes timeline start time in seconds for clip at [index].
+  double clipStartTime(int index) {
+    var t = 0.0;
+    for (var i = 0; i < index && i < state.timeline.length; i++) {
+      t += state.timeline[i].timelineDuration;
+    }
+    return t;
+  }
+
+  // --------------------------------------------------------------------------
+  // MUSIC LAB: IMPORT AUDIO / EXTRACT AUDIO + DSP + SHOT LIST
   // --------------------------------------------------------------------------
 
   Future<void> importAudioFile({required bool isId}) async {
@@ -240,8 +548,6 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
         return;
       }
       final file = picked.files.first;
-      // Copy picked audio out of iOS tmp/ inbox into persistent Documents/cinecut_audio
-      // so iOS sandbox cleanup never invalidates the music track before rendering!
       var persistedPath = file.path!;
       try {
         final docs = await getApplicationDocumentsDirectory();
@@ -258,10 +564,7 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
         isId: isId,
       );
     } catch (e) {
-      state = state.copyWith(
-        busyMusic: false,
-        errorMessage: _cleanError(e),
-      );
+      state = state.copyWith(busyMusic: false, errorMessage: _cleanError(e));
     }
   }
 
@@ -295,7 +598,6 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
         errorMessage: _cleanError(e),
       );
     } finally {
-      // Remove the copied reference video immediately so it never leaks storage!
       if (tempRefVideo != null) {
         try {
           await engine.deleteFile(tempRefVideo);
@@ -323,14 +625,15 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       clearBlueprint: true,
       busyMusic: false,
       clearStatus: true,
-      polish: state.polish.copyWith(musicStartSec: 0.0),
+      polish: state.polish.copyWith(musicStartSec: 0.0, musicMuted: false),
     );
-    // Auto-generate initial shooting concept right after loading music!
+    schedulePreviewSync(immediate: true);
     await generateShotListBlueprint(isId: isId);
   }
 
   void clearMusic() {
     state = state.copyWith(clearMusic: true, clearBlueprint: true);
+    schedulePreviewSync(immediate: true);
   }
 
   Future<void> generateShotListBlueprint({required bool isId}) async {
@@ -399,7 +702,7 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       final clip = await engine.analyzeClip(
         id: 'clip_${DateTime.now().microsecondsSinceEpoch}',
         videoPath: path,
-        name: path.split('/').last,
+        name: 'SHOT ${state.clips.length + 1}',
       );
       final updatedClips = [...state.clips, clip];
       final updatedShots = bp.shots
@@ -416,7 +719,6 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
     }
   }
 
-  /// Assembles timeline directly in the exact order of filmed Shot List slots!
   void assembleFromShotList({required bool isId}) {
     final bp = state.blueprint;
     if (bp == null) return;
@@ -438,6 +740,7 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
         path: analyzed.path,
         name: shot.title,
         thumbPath: analyzed.thumbPath,
+        filmstripPaths: analyzed.filmstripPaths,
         sourceStart: start,
         sourceEnd: end,
         sourceDuration: analyzed.duration,
@@ -450,8 +753,12 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       ));
     }
     if (built.isEmpty) return;
+    _pushHistory();
     state = state.copyWith(
       timeline: built,
+      clearSelection: true,
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
       directorRationale: isId
           ? 'Timeline dirakit persis mengikuti urutan Shot List (${built.length} adegan) & ritme lagu.'
           : 'Timeline assembled directly from your filmed Shot List (${built.length} shots).',
@@ -461,10 +768,11 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
         titleStyle: 'a24',
       ),
     );
+    schedulePreviewSync(immediate: true, seekTo: 0.0);
   }
 
   // --------------------------------------------------------------------------
-  // CUT STUDIO: FOOTAGE BIN, SECOND BRAIN DIRECTING, MANUAL TIMELINE EDITS
+  // MEDIA IMPORT & SECOND BRAIN DIRECTING
   // --------------------------------------------------------------------------
 
   Future<void> importFootageClips({required bool isId}) async {
@@ -473,8 +781,8 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       busyImportingClips: true,
       clearError: true,
       statusMessage: isId
-          ? 'Memilih & menganalisis kualitas klip video...'
-          : 'Importing & analyzing footage quality...',
+          ? 'Mengimpor & membuat filmstrip klip...'
+          : 'Importing & building clip filmstrips...',
     );
     try {
       final paths = await engine.pickVideosFromPhotos(limit: 20);
@@ -486,8 +794,8 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       for (var i = 0; i < paths.length; i++) {
         state = state.copyWith(
           statusMessage: isId
-              ? 'Menganalisis klip ${i + 1}/${paths.length} (gerak, ketajaman, golden segment)...'
-              : 'Analyzing clip ${i + 1}/${paths.length} (motion, sharpness, golden trim)...',
+              ? 'Menganalisis klip ${i + 1}/${paths.length}...'
+              : 'Analyzing clip ${i + 1}/${paths.length}...',
         );
         final p = paths[i];
         try {
@@ -499,30 +807,35 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
           analyzed.add(item);
         } catch (_) {}
       }
-      final nextClips = [...state.clips, ...analyzed];
-      // If timeline is still empty, seed it immediately with golden segments
-      final nextTimeline = state.timeline.isEmpty
-          ? analyzed
-              .map((c) => TimelineClip(
-                    id: 'init_${c.id}',
-                    sourceClipId: c.id,
-                    path: c.path,
-                    name: c.name,
-                    thumbPath: c.thumbPath,
-                    sourceStart: c.bestStartSec,
-                    sourceEnd: c.bestEndSec,
-                    sourceDuration: c.duration,
-                    hasDialogue: c.hasDialogue,
-                  ))
-              .toList()
-          : state.timeline;
+      if (analyzed.isEmpty) {
+        state = state.copyWith(busyImportingClips: false, clearStatus: true);
+        return;
+      }
+      _pushHistory();
+      final appended = analyzed
+          .map((c) => TimelineClip(
+                id: 'tl_${c.id}',
+                sourceClipId: c.id,
+                path: c.path,
+                name: c.name,
+                thumbPath: c.thumbPath,
+                filmstripPaths: c.filmstripPaths,
+                sourceStart: c.bestStartSec,
+                sourceEnd: c.bestEndSec,
+                sourceDuration: c.duration,
+                hasDialogue: c.hasDialogue,
+              ))
+          .toList();
 
       state = state.copyWith(
-        clips: nextClips,
-        timeline: nextTimeline,
+        clips: [...state.clips, ...analyzed],
+        timeline: [...state.timeline, ...appended],
+        canUndo: _undoStack.isNotEmpty,
+        canRedo: _redoStack.isNotEmpty,
         busyImportingClips: false,
         clearStatus: true,
       );
+      schedulePreviewSync(immediate: true);
     } catch (e) {
       state = state.copyWith(
         busyImportingClips: false,
@@ -532,27 +845,6 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
     }
   }
 
-  void removeSourceClip(String clipId) {
-    final removed = state.clips.where((c) => c.id == clipId).toList();
-    final removedPaths = removed.map((c) => c.path).toSet();
-    final bp = state.blueprint;
-    final nextBp = (bp == null || removedPaths.isEmpty)
-        ? bp
-        : bp.copyWith(
-            shots: bp.shots
-                .map((s) => (s.attachedClipPath != null &&
-                        removedPaths.contains(s.attachedClipPath))
-                    ? s.copyWith(clearAttachment: true)
-                    : s)
-                .toList(),
-          );
-    state = state.copyWith(
-      clips: state.clips.where((c) => c.id != clipId).toList(),
-      timeline: state.timeline.where((t) => t.sourceClipId != clipId).toList(),
-      blueprint: nextBp,
-    );
-  }
-
   Future<void> directMyCut({required bool isId}) async {
     if (state.clips.isEmpty || state.busyDirecting) return;
     state = state.copyWith(
@@ -560,11 +852,11 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       clearError: true,
       statusMessage: state.hasGeminiKey
           ? (isId
-              ? 'Second Brain AI menonton klip & mendengarkan lagu untuk menyusun edit...'
-              : 'Second Brain AI watching clips & listening to music to direct cut...')
+              ? 'Second Brain AI menonton klip & mendengarkan lagu...'
+              : 'Second Brain AI watching clips & listening to song...')
           : (isId
-              ? 'Menyusun urutan cerita, beat-sync & Beat Drop otomatis...'
-              : 'Auto-directing story order, beat-sync & Beat Drop...'),
+              ? 'Merangkai timeline otomatis sesuai BPM & Beat Drop...'
+              : 'Auto-directing timeline to BPM & Beat Drop...'),
     );
     try {
       ({String base64, String mimeType, double duration})? snippet;
@@ -589,8 +881,12 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
         audioSnippet: snippet,
       );
 
+      _pushHistory();
       state = state.copyWith(
         timeline: directed.clips,
+        clearSelection: true,
+        canUndo: _undoStack.isNotEmpty,
+        canRedo: _redoStack.isNotEmpty,
         directorRationale: directed.rationale,
         lastCutByAi: directed.generatedByAi,
         polish: state.polish.copyWith(
@@ -607,6 +903,7 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
         busyDirecting: false,
         clearStatus: true,
       );
+      schedulePreviewSync(immediate: true, seekTo: 0.0);
     } catch (e) {
       state = state.copyWith(
         busyDirecting: false,
@@ -616,35 +913,8 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
     }
   }
 
-  void updateTimelineClip(TimelineClip updated) {
-    state = state.copyWith(
-      timeline: state.timeline
-          .map((c) => c.id == updated.id ? updated : c)
-          .toList(),
-    );
-  }
-
-  void moveTimelineClip(int fromIndex, int toIndex) {
-    if (fromIndex < 0 ||
-        fromIndex >= state.timeline.length ||
-        toIndex < 0 ||
-        toIndex >= state.timeline.length) {
-      return;
-    }
-    final list = List<TimelineClip>.from(state.timeline);
-    final item = list.removeAt(fromIndex);
-    list.insert(toIndex, item);
-    state = state.copyWith(timeline: list);
-  }
-
-  void removeTimelineClip(String id) {
-    state = state.copyWith(
-      timeline: state.timeline.where((c) => c.id != id).toList(),
-    );
-  }
-
   // --------------------------------------------------------------------------
-  // RENDER MASTER & EXPORTS LIBRARY
+  // MASTER EXPORT & EXPORTS LIBRARY
   // --------------------------------------------------------------------------
 
   Future<String?> renderCurrentTimeline({
@@ -656,7 +926,7 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       busyRendering: true,
       clearError: true,
       statusMessage: isId
-          ? 'Merender master video GPU (Metal)...'
+          ? 'Merender master video di Metal GPU...'
           : 'Rendering master video on Metal GPU...',
     );
     try {
