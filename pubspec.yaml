@@ -1,0 +1,28 @@
+name: cinecut_ios
+description: Companion AI Cinema Director, Music-Driven Auto-Editor & Shot List Studio for CineLens iOS.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.5.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  flutter_riverpod: ^2.6.1
+  shared_preferences: ^2.3.3
+  video_player: ^2.9.2
+  share_plus: ^10.1.2
+  file_picker: ^8.1.4
+  path_provider: ^2.1.5
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true

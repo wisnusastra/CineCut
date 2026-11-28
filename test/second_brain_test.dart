@@ -1,0 +1,148 @@
+import 'package:cinecut_ios/data/second_brain_service.dart';
+import 'package:cinecut_ios/domain/models/cinecut_models.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  const brain = SecondBrainService();
+
+  MusicAnalysis makeSong({
+    required double bpm,
+    required double dropSec,
+    required String paceProfile,
+  }) {
+    final beats = List<double>.generate(40, (i) => i * (60.0 / bpm));
+    return MusicAnalysis(
+      path: '/tmp/song.m4a',
+      name: 'Test Song',
+      duration: 32.0,
+      bpm: bpm,
+      beats: beats,
+      dropSec: dropSec,
+      waveform: List<double>.filled(64, 0.5),
+      energyCurve: List<double>.filled(40, 0.5),
+      avgEnergy: paceProfile == 'chill_lofi' ? 0.35 : 0.72,
+      paceProfile: paceProfile,
+      sections: [
+        const MusicSection(label: 'Intro', start: 0, end: 4, energy: 0.3),
+        MusicSection(label: 'Build-Up', start: 4, end: dropSec, energy: 0.5),
+        MusicSection(label: 'Drop / Peak', start: dropSec, end: 26, energy: 0.9),
+        const MusicSection(label: 'Outro', start: 26, end: 32, energy: 0.35),
+      ],
+    );
+  }
+
+  List<AnalyzedClip> makeClips() {
+    return const [
+      AnalyzedClip(
+        id: 'calm_wide',
+        path: '/tmp/c1.mov',
+        name: 'CLIP 1',
+        duration: 8.0,
+        width: 1080,
+        height: 1920,
+        fps: 24,
+        isPortrait: true,
+        hasAudio: true,
+        hasDialogue: false,
+        audioRms: 0.01,
+        brightness: 0.52,
+        sharpness: 0.90,
+        motionScore: 0.12,
+        bestStartSec: 0.9,
+        bestEndSec: 7.0,
+        thumbPath: '',
+        keyframesBase64: [],
+      ),
+      AnalyzedClip(
+        id: 'action_hero',
+        path: '/tmp/c2.mov',
+        name: 'CLIP 2',
+        duration: 9.0,
+        width: 1080,
+        height: 1920,
+        fps: 60,
+        isPortrait: true,
+        hasAudio: true,
+        hasDialogue: false,
+        audioRms: 0.02,
+        brightness: 0.48,
+        sharpness: 0.85,
+        motionScore: 0.92,
+        bestStartSec: 1.0,
+        bestEndSec: 8.0,
+        thumbPath: '',
+        keyframesBase64: [],
+      ),
+      AnalyzedClip(
+        id: 'dialogue_mid',
+        path: '/tmp/c3.mov',
+        name: 'CLIP 3',
+        duration: 7.0,
+        width: 1080,
+        height: 1920,
+        fps: 24,
+        isPortrait: true,
+        hasAudio: true,
+        hasDialogue: true,
+        audioRms: 0.08,
+        brightness: 0.55,
+        sharpness: 0.78,
+        motionScore: 0.34,
+        bestStartSec: 0.8,
+        bestEndSec: 6.2,
+        thumbPath: '',
+        keyframesBase64: [],
+      ),
+    ];
+  }
+
+  test('Offline Music Blueprint adapts tone & shots to slow vs drop songs', () {
+    final slow = makeSong(bpm: 82, dropSec: 10.0, paceProfile: 'chill_lofi');
+    final fast = makeSong(bpm: 132, dropSec: 8.5, paceProfile: 'high_energy_drop');
+
+    final bpSlow = brain.buildOfflineBlueprint(music: slow, themeHint: 'Coffee');
+    final bpFast = brain.buildOfflineBlueprint(music: fast, themeHint: 'Night Ride');
+
+    expect(bpSlow.shots.length, greaterThanOrEqualTo(5));
+    expect(bpFast.shots.length, greaterThanOrEqualTo(5));
+    expect(bpSlow.recommendedFps, equals(24));
+    expect(bpFast.recommendedFps, equals(60));
+    expect(bpFast.shots.any((s) => s.isDropMoment), isTrue);
+    expect(bpSlow.recommendedCineLensTone, isNot(equals(bpFast.recommendedCineLensTone)));
+  });
+
+  test('Offline Second Brain places highest-motion hero clip on Beat Drop', () {
+    final fast = makeSong(bpm: 130, dropSec: 7.5, paceProfile: 'high_energy_drop');
+    final slow = makeSong(bpm: 80, dropSec: 9.0, paceProfile: 'chill_lofi');
+    final clips = makeClips();
+
+    final fastCut = brain.buildOfflineDirectedCut(clips: clips, music: fast);
+    final slowCut = brain.buildOfflineDirectedCut(clips: clips, music: slow);
+
+    expect(fastCut.clips.length, equals(clips.length));
+    final dropSeg = fastCut.clips.firstWhere((c) => c.isDropCue);
+    expect(dropSeg.sourceClipId, equals('action_hero'));
+    expect(dropSeg.transition, equals('flash'));
+    expect(dropSeg.speed, lessThan(1.0)); // 60fps hero slowed down smoothly!
+
+    // Slow chill song should produce longer average shot duration than fast drop song
+    final avgFast = fastCut.clips.fold<double>(0, (s, c) => s + c.timelineDuration) / fastCut.clips.length;
+    final avgSlow = slowCut.clips.fold<double>(0, (s, c) => s + c.timelineDuration) / slowCut.clips.length;
+    expect(avgSlow, greaterThan(avgFast));
+
+    // All trim bounds must stay strictly inside clip durations
+    for (final seg in [...fastCut.clips, ...slowCut.clips]) {
+      expect(seg.sourceStart, greaterThanOrEqualTo(0.0));
+      expect(seg.sourceEnd, lessThanOrEqualTo(seg.sourceDuration));
+      expect(seg.sourceEnd, greaterThan(seg.sourceStart));
+    }
+  });
+
+  test('parseJsonObject cleanly handles markdown fences', () {
+    const raw = '```json\n{"conceptTitle": "NIGHT RUN", "recommendedFps": 24}\n```';
+    final map = SecondBrainService.parseJsonObject(raw);
+    expect(map, isNotNull);
+    expect(map!['conceptTitle'], equals('NIGHT RUN'));
+    expect(map['recommendedFps'], equals(24));
+  });
+}
