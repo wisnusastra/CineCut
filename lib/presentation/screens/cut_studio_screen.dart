@@ -22,12 +22,16 @@ class _CutStudioScreenState extends ConsumerState<CutStudioScreen> {
   final TextEditingController _briefCtrl = TextEditingController();
   final TextEditingController _titleCtrl = TextEditingController();
   final TextEditingController _subCtrl = TextEditingController();
+  final FocusNode _titleFocus = FocusNode();
+  final FocusNode _subFocus = FocusNode();
 
   @override
   void dispose() {
     _briefCtrl.dispose();
     _titleCtrl.dispose();
     _subCtrl.dispose();
+    _titleFocus.dispose();
+    _subFocus.dispose();
     super.dispose();
   }
 
@@ -121,11 +125,14 @@ class _CutStudioScreenState extends ConsumerState<CutStudioScreen> {
                 ),
                 RangeSlider(
                   values: RangeValues(
-                    start.clamp(0.0, clip.sourceDuration),
-                    end.clamp(0.0, clip.sourceDuration),
+                    start.clamp(0.0, clip.sourceDuration < 0.5 ? 0.5 : clip.sourceDuration),
+                    end.clamp(
+                      start.clamp(0.0, clip.sourceDuration < 0.5 ? 0.5 : clip.sourceDuration),
+                      clip.sourceDuration < 0.5 ? 0.5 : clip.sourceDuration,
+                    ),
                   ),
                   min: 0.0,
-                  max: clip.sourceDuration.clamp(0.5, 600.0),
+                  max: clip.sourceDuration < 0.5 ? 0.5 : clip.sourceDuration,
                   activeColor: AppTheme.cinemaAmber,
                   onChanged: (v) {
                     if (v.end - v.start < 0.35) return;
@@ -272,11 +279,11 @@ class _CutStudioScreenState extends ConsumerState<CutStudioScreen> {
     final notifier = ref.read(cineCutProvider.notifier);
     final engine = ref.watch(nativeEngineProvider);
 
-    // Keep title controllers synced when AI suggests a title
-    if (_titleCtrl.text != st.polish.titleText && !_titleCtrl.selection.isValid) {
+    // Keep title controllers synced when AI suggests a title (only when unfocused)
+    if (!_titleFocus.hasFocus && _titleCtrl.text != st.polish.titleText) {
       _titleCtrl.text = st.polish.titleText;
     }
-    if (_subCtrl.text != st.polish.titleSubtitle && !_subCtrl.selection.isValid) {
+    if (!_subFocus.hasFocus && _subCtrl.text != st.polish.titleSubtitle) {
       _subCtrl.text = st.polish.titleSubtitle;
     }
 
@@ -764,6 +771,7 @@ class _CutStudioScreenState extends ConsumerState<CutStudioScreen> {
                       Expanded(
                         child: TextField(
                           controller: _titleCtrl,
+                          focusNode: _titleFocus,
                           onChanged: (v) => notifier.updatePolish(
                             st.polish.copyWith(titleText: v),
                           ),
@@ -785,6 +793,7 @@ class _CutStudioScreenState extends ConsumerState<CutStudioScreen> {
                       Expanded(
                         child: TextField(
                           controller: _subCtrl,
+                          focusNode: _subFocus,
                           onChanged: (v) => notifier.updatePolish(
                             st.polish.copyWith(titleSubtitle: v),
                           ),

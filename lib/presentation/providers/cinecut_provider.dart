@@ -1,5 +1,8 @@
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../data/native_engine_service.dart';
@@ -28,6 +31,7 @@ class CineCutState {
   final String? errorMessage;
 
   // Settings (persisted)
+  final bool hydrated;
   final String geminiApiKey;
   final String geminiModel;
 
@@ -50,6 +54,7 @@ class CineCutState {
     this.busyRendering = false,
     this.statusMessage,
     this.errorMessage,
+    this.hydrated = false,
     this.geminiApiKey = '',
     this.geminiModel = 'gemini-2.5-flash',
   });
@@ -82,6 +87,7 @@ class CineCutState {
     bool clearStatus = false,
     String? errorMessage,
     bool clearError = false,
+    bool? hydrated,
     String? geminiApiKey,
     String? geminiModel,
   }) {
@@ -104,6 +110,7 @@ class CineCutState {
       busyRendering: busyRendering ?? this.busyRendering,
       statusMessage: clearStatus ? null : (statusMessage ?? this.statusMessage),
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
+      hydrated: hydrated ?? this.hydrated,
       geminiApiKey: geminiApiKey ?? this.geminiApiKey,
       geminiModel: geminiModel ?? this.geminiModel,
     );
@@ -155,6 +162,7 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       final ducking = prefs.getBool(_kDucking) ?? true;
       final sfx = prefs.getBool(_kSfx) ?? true;
       state = state.copyWith(
+        hydrated: true,
         geminiApiKey: key,
         geminiModel: model,
         polish: state.polish.copyWith(
@@ -164,7 +172,9 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
           enableSfx: sfx,
         ),
       );
-    } catch (_) {}
+    } catch (_) {
+      state = state.copyWith(hydrated: true);
+    }
     await refreshExports();
   }
 
@@ -230,8 +240,20 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
         return;
       }
       final file = picked.files.first;
+      // Copy picked audio out of iOS tmp/ inbox into persistent Documents/cinecut_audio
+      // so iOS sandbox cleanup never invalidates the music track before rendering!
+      var persistedPath = file.path!;
+      try {
+        final docs = await getApplicationDocumentsDirectory();
+        final audioDir = Directory('${docs.path}/cinecut_audio');
+        await audioDir.create(recursive: true);
+        final ext = file.name.contains('.') ? file.name.split('.').last : 'm4a';
+        final dst = '${audioDir.path}/MUSIC_${DateTime.now().millisecondsSinceEpoch}.$ext';
+        await File(persistedPath).copy(dst);
+        persistedPath = dst;
+      } catch (_) {}
       await _loadAndAnalyzeMusic(
-        audioPath: file.path!,
+        audioPath: persistedPath,
         displayName: file.name,
         isId: isId,
       );
@@ -246,18 +268,20 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
   Future<void> extractAudioFromReferenceVideo({required bool isId}) async {
     if (state.busyMusic) return;
     state = state.copyWith(busyMusic: true, clearError: true);
+    String? tempRefVideo;
     try {
       final paths = await engine.pickVideosFromPhotos(limit: 1);
       if (paths.isEmpty) {
         state = state.copyWith(busyMusic: false);
         return;
       }
+      tempRefVideo = paths.first;
       state = state.copyWith(
         statusMessage: isId
             ? 'Mengekstrak audio dari video referensi...'
             : 'Extracting audio from reference video...',
       );
-      final extractedPath = await engine.extractAudioFromVideo(paths.first);
+      final extractedPath = await engine.extractAudioFromVideo(tempRefVideo);
       final fileName = extractedPath.split('/').last;
       await _loadAndAnalyzeMusic(
         audioPath: extractedPath,
@@ -270,6 +294,13 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
         clearStatus: true,
         errorMessage: _cleanError(e),
       );
+    } finally {
+      // Remove the copied reference video immediately so it never leaks storage!
+      if (tempRefVideo != null) {
+        try {
+          await engine.deleteFile(tempRefVideo);
+        } catch (_) {}
+      }
     }
   }
 
@@ -502,9 +533,23 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
   }
 
   void removeSourceClip(String clipId) {
+    final removed = state.clips.where((c) => c.id == clipId).toList();
+    final removedPaths = removed.map((c) => c.path).toSet();
+    final bp = state.blueprint;
+    final nextBp = (bp == null || removedPaths.isEmpty)
+        ? bp
+        : bp.copyWith(
+            shots: bp.shots
+                .map((s) => (s.attachedClipPath != null &&
+                        removedPaths.contains(s.attachedClipPath))
+                    ? s.copyWith(clearAttachment: true)
+                    : s)
+                .toList(),
+          );
     state = state.copyWith(
       clips: state.clips.where((c) => c.id != clipId).toList(),
       timeline: state.timeline.where((t) => t.sourceClipId != clipId).toList(),
+      blueprint: nextBp,
     );
   }
 

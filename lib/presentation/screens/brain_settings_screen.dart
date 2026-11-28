@@ -32,7 +32,7 @@ class _BrainSettingsScreenState extends ConsumerState<BrainSettingsScreen> {
     final st = ref.watch(cineCutProvider);
     final notifier = ref.read(cineCutProvider.notifier);
 
-    if (!_initialized) {
+    if (!_initialized && st.hydrated) {
       _keyCtrl.text = st.geminiApiKey;
       _selectedModel = st.geminiModel;
       _initialized = true;
@@ -279,7 +279,7 @@ class _BrainSettingsScreenState extends ConsumerState<BrainSettingsScreen> {
                   ),
                   const Spacer(),
                   Text(
-                    'v1.0.0 PRO',
+                    'v1.0.1 PRO',
                     style: AppTheme.monoStyle(
                       color: AppTheme.textSecondary,
                       fontSize: 11,

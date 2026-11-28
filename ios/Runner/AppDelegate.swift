@@ -403,10 +403,10 @@ import UniformTypeIdentifiers
         dropSec = nearest
       }
 
-      // 7. Auto Musical Sections (Intro, Build, Drop/Peak, Outro)
-      let introEnd = max(2.0, min(dropSec * 0.45, 6.0))
-      let buildEnd = max(introEnd + 2.0, dropSec)
-      let dropEnd = min(duration - max(2.5, duration * 0.12), max(buildEnd + 6.0, duration * 0.82))
+      // 7. Auto Musical Sections (strictly monotonic even for short 4-7s clips)
+      let introEnd = min(duration * 0.25, max(1.0, min(dropSec * 0.45, 6.0)))
+      let buildEnd = min(duration * 0.65, max(introEnd + 0.5, dropSec))
+      let dropEnd = min(duration * 0.90, max(buildEnd + 0.8, duration * 0.82))
 
       func avgEnergy(from s: Double, to e: Double) -> Double {
         let i0 = max(0, min(frameCount - 1, Int(s * envRate)))
@@ -999,6 +999,7 @@ import UniformTypeIdentifiers
       var segments = [RenderedSegmentMeta]()
       var audioMixParams = [AVMutableAudioMixInputParameters]()
       let clipAudioParams = compClipAudio.map { AVMutableAudioMixInputParameters(track: $0) }
+      var clipAudioInserted = false
       var dialogueRanges = [(start: Double, end: Double)]()
       var cursor = CMTime.zero
 
@@ -1034,23 +1035,26 @@ import UniformTypeIdentifiers
           if abs(speed - 1.0) > 0.02 {
             compVideo.scaleTimeRange(CMTimeRange(start: cursor, duration: srcRange.duration), toDuration: scaledDur)
           }
-          if let dstAudio = compClipAudio, let srcAudio = asset.tracks(withMediaType: .audio).first {
-            try? dstAudio.insertTimeRange(srcRange, of: srcAudio, at: cursor)
+          if let dstAudio = compClipAudio,
+             let srcAudio = asset.tracks(withMediaType: .audio).first,
+             (try? dstAudio.insertTimeRange(srcRange, of: srcAudio, at: cursor)) != nil {
+            clipAudioInserted = true
             if abs(speed - 1.0) > 0.02 {
               dstAudio.scaleTimeRange(CMTimeRange(start: cursor, duration: srcRange.duration), toDuration: scaledDur)
             }
-            // Smooth J/L-cut fade-in & fade-out ramp on original clip audio
-            let fade = min(0.18, scaledDurSec * 0.25)
+            // Smooth non-overlapping J/L-cut fade-in & fade-out ramp on original clip audio
+            let fade = min(0.18, scaledDurSec * 0.22)
             clipAudioParams?.setVolumeRamp(
               fromStartVolume: 0.0,
               toEndVolume: vol,
               timeRange: CMTimeRange(start: cursor, duration: CMTime(seconds: fade, preferredTimescale: 600))
             )
-            let tailStart = CMTimeAdd(cursor, CMTime(seconds: max(0.0, scaledDurSec - fade), preferredTimescale: 600))
+            let tailStart = CMTimeAdd(cursor, CMTime(seconds: max(fade + 0.02, scaledDurSec - fade), preferredTimescale: 600))
+            let tailDur = max(0.02, scaledDurSec - max(fade + 0.02, scaledDurSec - fade))
             clipAudioParams?.setVolumeRamp(
               fromStartVolume: vol,
               toEndVolume: 0.0,
-              timeRange: CMTimeRange(start: tailStart, duration: CMTime(seconds: fade, preferredTimescale: 600))
+              timeRange: CMTimeRange(start: tailStart, duration: CMTime(seconds: tailDur, preferredTimescale: 600))
             )
           }
 
@@ -1079,11 +1083,14 @@ import UniformTypeIdentifiers
         return
       }
 
-      if let cap = clipAudioParams {
+      if clipAudioInserted, let cap = clipAudioParams {
         audioMixParams.append(cap)
+      } else if let emptyClipAudio = compClipAudio {
+        // Never leave an empty audio track inside AVMutableComposition (causes -11800 on iOS!)
+        composition.removeTrack(emptyClipAudio)
       }
 
-      // Track 2: Music Track with Smooth Fade + Auto-Ducking (-10 dB on dialogue clips!)
+      // Track 2: Music Track with Smooth Fade + Non-Overlapping Auto-Ducking (-10 dB on dialogue clips!)
       if let mPath = musicPath, !mPath.isEmpty, musicVolume > 0.01 {
         let mAsset = AVURLAsset(url: URL(fileURLWithPath: mPath))
         if let srcMusic = mAsset.tracks(withMediaType: .audio).first,
@@ -1098,20 +1105,32 @@ import UniformTypeIdentifiers
           )
           if (try? compMusic.insertTimeRange(mRange, of: srcMusic, at: .zero)) != nil {
             let mParams = AVMutableAudioMixInputParameters(track: compMusic)
-            mParams.setVolume(musicVolume, at: .zero)
             let fadeIn = min(0.65, useDur * 0.2)
+            let fadeOut = min(1.8, useDur * 0.28)
+            let fadeOutStart = max(fadeIn + 0.1, useDur - fadeOut)
+
+            mParams.setVolume(musicVolume, at: .zero)
             mParams.setVolumeRamp(
               fromStartVolume: 0.0,
               toEndVolume: musicVolume,
               timeRange: CMTimeRange(start: .zero, duration: CMTime(seconds: fadeIn, preferredTimescale: 600))
             )
-            // Apply Auto-Ducking during dialogue segments
-            if autoDucking {
+            // Merge adjacent dialogue ranges & clamp strictly between fadeIn and fadeOutStart
+            // so AVAudioMix volume ramps NEVER overlap!
+            if autoDucking && !dialogueRanges.isEmpty {
+              var merged = [(start: Double, end: Double)]()
+              for r in dialogueRanges.sorted(by: { $0.start < $1.start }) {
+                if let last = merged.last, r.start <= last.end + 0.50 {
+                  merged[merged.count - 1].end = max(last.end, r.end)
+                } else {
+                  merged.append(r)
+                }
+              }
               let ducked = musicVolume * 0.30 // ~ -10.5 dB
-              for d in dialogueRanges {
-                let dStart = max(fadeIn, d.start)
-                let dEnd = min(useDur - 0.3, d.end)
-                guard dEnd > dStart + 0.35 else { continue }
+              for d in merged {
+                let dStart = max(fadeIn + 0.05, d.start)
+                let dEnd = min(fadeOutStart - 0.05, d.end)
+                guard dEnd > dStart + 0.65 else { continue }
                 mParams.setVolumeRamp(
                   fromStartVolume: musicVolume,
                   toEndVolume: ducked,
@@ -1124,22 +1143,23 @@ import UniformTypeIdentifiers
                   fromStartVolume: ducked,
                   toEndVolume: musicVolume,
                   timeRange: CMTimeRange(
-                    start: CMTime(seconds: max(dStart + 0.25, dEnd - 0.30), preferredTimescale: 600),
+                    start: CMTime(seconds: dEnd - 0.30, preferredTimescale: 600),
                     duration: CMTime(seconds: 0.30, preferredTimescale: 600)
                   )
                 )
               }
             }
-            let fadeOut = min(1.8, useDur * 0.28)
             mParams.setVolumeRamp(
               fromStartVolume: musicVolume,
               toEndVolume: 0.0,
               timeRange: CMTimeRange(
-                start: CMTime(seconds: max(0.0, useDur - fadeOut), preferredTimescale: 600),
-                duration: CMTime(seconds: fadeOut, preferredTimescale: 600)
+                start: CMTime(seconds: fadeOutStart, preferredTimescale: 600),
+                duration: CMTime(seconds: max(0.05, useDur - fadeOutStart), preferredTimescale: 600)
               )
             )
             audioMixParams.append(mParams)
+          } else {
+            composition.removeTrack(compMusic)
           }
         }
       }
@@ -1191,6 +1211,8 @@ import UniformTypeIdentifiers
             let sParams = AVMutableAudioMixInputParameters(track: compSfx)
             sParams.setVolume(0.42, at: .zero)
             audioMixParams.append(sParams)
+          } else {
+            composition.removeTrack(compSfx)
           }
         }
       }
@@ -1387,6 +1409,7 @@ import UniformTypeIdentifiers
       }
 
       DispatchQueue.main.async {
+        self.activeExportSession?.cancelExport()
         self.activeExportSession = exporter
         self.exportProgressTimer?.invalidate()
         self.exportProgressTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self, weak exporter] _ in

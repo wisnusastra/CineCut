@@ -30,6 +30,7 @@ class _VideoPreviewScreenState extends ConsumerState<VideoPreviewScreen> {
   bool _muted = false;
   bool _saving = false;
   bool _savedToPhotos = false;
+  String? _loadError;
 
   @override
   void initState() {
@@ -39,16 +40,21 @@ class _VideoPreviewScreenState extends ConsumerState<VideoPreviewScreen> {
   }
 
   Future<void> _initPlayer() async {
-    final ctrl = VideoPlayerController.file(File(widget.videoPath));
-    await ctrl.initialize();
-    await ctrl.setLooping(true);
-    await ctrl.setVolume(1.0);
-    await ctrl.play();
-    if (!mounted) {
-      await ctrl.dispose();
-      return;
+    try {
+      final ctrl = VideoPlayerController.file(File(widget.videoPath));
+      await ctrl.initialize();
+      await ctrl.setLooping(true);
+      await ctrl.setVolume(1.0);
+      await ctrl.play();
+      if (!mounted) {
+        await ctrl.dispose();
+        return;
+      }
+      setState(() => _controller = ctrl);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _loadError = e.toString());
     }
-    setState(() => _controller = ctrl);
   }
 
   @override
@@ -126,7 +132,16 @@ class _VideoPreviewScreenState extends ConsumerState<VideoPreviewScreen> {
           children: [
             Expanded(
               child: Center(
-                child: ctrl == null || !ctrl.value.isInitialized
+                child: _loadError != null
+                    ? Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          _loadError!,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: AppTheme.cinemaRed, fontSize: 13),
+                        ),
+                      )
+                    : ctrl == null || !ctrl.value.isInitialized
                     ? const CupertinoActivityIndicator(color: AppTheme.cinemaAmber)
                     : GestureDetector(
                         onTap: () {
