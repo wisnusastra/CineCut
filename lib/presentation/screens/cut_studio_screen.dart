@@ -157,7 +157,7 @@ class _CutStudioScreenState extends ConsumerState<CutStudioScreen> {
                               borderRadius: BorderRadius.circular(7),
                             ),
                             child: Text(
-                              '${sp}×',
+                              '$sp×',
                               style: AppTheme.monoStyle(
                                 color: (speed - sp).abs() < 0.05
                                     ? Colors.black

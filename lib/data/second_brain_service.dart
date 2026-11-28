@@ -830,5 +830,5 @@ Return ONLY valid JSON:
     }
   }
 
-  static double _round2(double v) => (v * 100.0).round() / 100.0;
+  static double _round2(num v) => (v.toDouble() * 100.0).round() / 100.0;
 }
