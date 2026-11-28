@@ -9,7 +9,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 @main
-@objc class AppDelegate: FlutterAppDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var channel: FlutterMethodChannel?
   private let mediaPicker = CineCutMediaPicker()
   private var activeExportSession: AVAssetExportSession?
@@ -33,22 +33,20 @@ import UniformTypeIdentifiers
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
-    GeneratedPluginRegistrant.register(with: self)
-    setupChannelIfNeeded()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
-  override func applicationDidBecomeActive(_ application: UIApplication) {
-    super.applicationDidBecomeActive(application)
-    setupChannelIfNeeded()
+  /// UIScene lifecycle entry point for Flutter 3.x+: plugins and MethodChannels
+  /// MUST be registered here via `engineBridge` instead of `didFinishLaunchingWithOptions`.
+  func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+    GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    registerEngineChannel(with: engineBridge.applicationRegistrar)
   }
 
-  private func setupChannelIfNeeded() {
-    guard channel == nil else { return }
-    guard let controller = topFlutterViewController() else { return }
+  private func registerEngineChannel(with registrar: FlutterApplicationRegistrar) {
     let ch = FlutterMethodChannel(
       name: "com.cinecut.ios/engine",
-      binaryMessenger: controller.binaryMessenger
+      binaryMessenger: registrar.messenger()
     )
     ch.setMethodCallHandler { [weak self] call, result in
       self?.handleMethodCall(call, result: result)

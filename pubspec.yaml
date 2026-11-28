@@ -1,7 +1,7 @@
 name: cinecut_ios
 description: Companion AI Cinema Director, Music-Driven Auto-Editor & Shot List Studio for CineLens iOS.
 publish_to: 'none'
-version: 1.0.1+2
+version: 1.0.2+3
 
 environment:
   sdk: '>=3.5.0 <4.0.0'

@@ -279,7 +279,7 @@ class _BrainSettingsScreenState extends ConsumerState<BrainSettingsScreen> {
                   ),
                   const Spacer(),
                   Text(
-                    'v1.0.1 PRO',
+                    'v1.0.2 PRO',
                     style: AppTheme.monoStyle(
                       color: AppTheme.textSecondary,
                       fontSize: 11,
