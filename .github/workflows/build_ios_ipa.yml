@@ -1,0 +1,91 @@
+name: Build CineCut iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: 1. Get Dependencies
+        run: flutter pub get
+
+      - name: 2. Build iOS Release Unsigned
+        shell: bash
+        run: |
+          set -o pipefail
+          set -x
+
+          sed -i '' 's/CODE_SIGN_STYLE = Automatic;/CODE_SIGN_STYLE = Manual;/g' ios/Runner.xcodeproj/project.pbxproj
+          sed -i '' 's/ProvisioningStyle = Automatic;/ProvisioningStyle = Manual;/g' ios/Runner.xcodeproj/project.pbxproj
+
+          flutter build ios --release --no-codesign --no-pub 2>&1 | tee build-ios.log
+
+      - name: 3. Pack to IPA
+        shell: bash
+        run: |
+          set -o pipefail
+
+          {
+            set -x
+            APP_PATH=""
+            for candidate in \
+              build/ios/iphoneos/Runner.app \
+              build/ios/Release-iphoneos/Runner.app \
+              build/ios/Release/Runner.app
+            do
+              if [ -d "$candidate" ]; then
+                APP_PATH="$candidate"
+                break
+              fi
+            done
+            if [ -z "$APP_PATH" ]; then
+              APP_PATH="$(find build/ios -maxdepth 4 -name Runner.app -type d | head -n 1)"
+            fi
+
+            if [ -z "$APP_PATH" ]; then
+              echo "ERROR: Runner.app was not produced by the build."
+              exit 1
+            fi
+
+            rm -rf build/ios/ipa
+            mkdir -p build/ios/ipa/Payload
+            cp -R "$APP_PATH" build/ios/ipa/Payload/
+            cd build/ios/ipa
+            zip -qry CineCut_iOS.ipa Payload
+            ls -lh CineCut_iOS.ipa
+          } 2>&1 | tee pack-ipa.log
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineCut-iOS-IPA
+          path: build/ios/ipa/CineCut_iOS.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA to latest-ipa release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          gh release view latest-ipa >/dev/null 2>&1 || \
+            gh release create latest-ipa \
+              --title "CineCut iOS IPA (latest)" \
+              --notes "Unsigned IPA built from the latest main build. Sideload with AltStore/SideStore/Sideloadly."
+          gh release upload latest-ipa build/ios/ipa/CineCut_iOS.ipa --clobber
