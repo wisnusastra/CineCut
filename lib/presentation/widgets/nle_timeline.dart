@@ -23,6 +23,7 @@ class NleTimeline extends StatefulWidget {
   final ValueNotifier<bool> isPlaying;
   final void Function(double seconds, {required bool exact}) onScrub;
   final void Function(String? clipId) onSelectClip;
+  final VoidCallback onTrimStart;
   final void Function(TimelineClip clip) onTrimClipLive;
   final void Function(TimelineClip clip) onTrimClipCommit;
   final void Function(String clipId) onTapTransition;
@@ -44,6 +45,7 @@ class NleTimeline extends StatefulWidget {
     required this.isPlaying,
     required this.onScrub,
     required this.onSelectClip,
+    required this.onTrimStart,
     required this.onTrimClipLive,
     required this.onTrimClipCommit,
     required this.onTapTransition,
@@ -62,6 +64,7 @@ class NleTimeline extends StatefulWidget {
 class _NleTimelineState extends State<NleTimeline> {
   final ScrollController _scroll = ScrollController();
   bool _userDragging = false;
+  bool _isTrimming = false;
   bool _syncingFromPlayer = false;
 
   double get _pxPerSec => 52.0 * widget.zoom;
@@ -70,6 +73,17 @@ class _NleTimelineState extends State<NleTimeline> {
   void initState() {
     super.initState();
     widget.playheadSec.addListener(_onPlayerTick);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      final target = safeClampDouble(
+        widget.playheadSec.value * _pxPerSec,
+        0.0,
+        _scroll.position.maxScrollExtent,
+      );
+      _syncingFromPlayer = true;
+      _scroll.jumpTo(target);
+      _syncingFromPlayer = false;
+    });
   }
 
   @override
@@ -81,9 +95,12 @@ class _NleTimelineState extends State<NleTimeline> {
     }
     if (oldWidget.zoom != widget.zoom && _scroll.hasClients) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!_scroll.hasClients) return;
-        final target = (widget.playheadSec.value * _pxPerSec)
-            .clamp(0.0, _scroll.position.maxScrollExtent);
+        if (!mounted || !_scroll.hasClients) return;
+        final target = safeClampDouble(
+          widget.playheadSec.value * _pxPerSec,
+          0.0,
+          _scroll.position.maxScrollExtent,
+        );
         _syncingFromPlayer = true;
         _scroll.jumpTo(target);
         _syncingFromPlayer = false;
@@ -99,10 +116,12 @@ class _NleTimelineState extends State<NleTimeline> {
   }
 
   void _onPlayerTick() {
-    if (_userDragging || !_scroll.hasClients) return;
-    if (!widget.isPlaying.value) return;
-    final target = (widget.playheadSec.value * _pxPerSec)
-        .clamp(0.0, _scroll.position.maxScrollExtent);
+    if (_userDragging || _isTrimming || !_scroll.hasClients) return;
+    final target = safeClampDouble(
+      widget.playheadSec.value * _pxPerSec,
+      0.0,
+      _scroll.position.maxScrollExtent,
+    );
     if ((_scroll.offset - target).abs() > 1.0) {
       _syncingFromPlayer = true;
       _scroll.jumpTo(target);
@@ -111,15 +130,15 @@ class _NleTimelineState extends State<NleTimeline> {
   }
 
   bool _handleScrollNotification(ScrollNotification n) {
-    if (_syncingFromPlayer) return false;
+    if (_syncingFromPlayer || _isTrimming) return false;
     if (n is ScrollStartNotification && n.dragDetails != null) {
       _userDragging = true;
     } else if (n is ScrollUpdateNotification && _userDragging) {
-      final sec = (_scroll.offset / _pxPerSec).clamp(0.0, _totalDur);
+      final sec = safeClampDouble(_scroll.offset / _pxPerSec, 0.0, _totalDur);
       widget.onScrub(sec, exact: false);
     } else if (n is ScrollEndNotification && _userDragging) {
       _userDragging = false;
-      final sec = (_scroll.offset / _pxPerSec).clamp(0.0, _totalDur);
+      final sec = safeClampDouble(_scroll.offset / _pxPerSec, 0.0, _totalDur);
       widget.onScrub(sec, exact: true);
     }
     return false;
@@ -182,6 +201,7 @@ class _NleTimelineState extends State<NleTimeline> {
                       height: 24,
                       color: AppTheme.cinemaGreen,
                       muted: widget.polish.sfxMuted || !widget.polish.enableSfx,
+                      compactHorizontal: true,
                       onTapMute: widget.onToggleSfxMute,
                     ),
                   ],
@@ -199,7 +219,9 @@ class _NleTimelineState extends State<NleTimeline> {
                         child: SingleChildScrollView(
                           controller: _scroll,
                           scrollDirection: Axis.horizontal,
-                          physics: const ClampingScrollPhysics(),
+                          physics: _isTrimming
+                              ? const NeverScrollableScrollPhysics()
+                              : const ClampingScrollPhysics(),
                           child: SizedBox(
                             width: halfLead + timelineContentW + 68 + halfLead,
                             child: Column(
@@ -216,6 +238,7 @@ class _NleTimelineState extends State<NleTimeline> {
                                         totalSec: totalDur,
                                         pxPerSec: _pxPerSec,
                                         music: widget.music,
+                                        musicStartSec: widget.polish.musicStartSec,
                                       ),
                                     ),
                                   ),
@@ -235,7 +258,7 @@ class _NleTimelineState extends State<NleTimeline> {
                                   height: 62,
                                   child: Padding(
                                     padding: EdgeInsets.only(left: halfLead),
-                                    child: _buildVideoTrack(),
+                                    child: _buildVideoTrack(timelineContentW),
                                   ),
                                 ),
 
@@ -327,11 +350,12 @@ class _NleTimelineState extends State<NleTimeline> {
       );
     }
 
-    final startX = (p.titleStartSec.clamp(0.0, totalDur)) * _pxPerSec;
+    final safeStart = safeClampDouble(p.titleStartSec, 0.0, math.max(0.0, totalDur - 0.1));
+    final safeEnd = safeClampDouble(p.titleEndSec, math.min(totalDur, safeStart + 0.1), totalDur);
+    final startX = safeStart * _pxPerSec;
     final barW = math.max(
-      46.0,
-      ((p.titleEndSec.clamp(p.titleStartSec + 0.5, totalDur) - p.titleStartSec) *
-          _pxPerSec),
+      36.0,
+      math.min(width - startX, math.max(0.1, safeEnd - safeStart) * _pxPerSec),
     );
     return SizedBox(
       width: width,
@@ -370,7 +394,7 @@ class _NleTimelineState extends State<NleTimeline> {
     );
   }
 
-  Widget _buildVideoTrack() {
+  Widget _buildVideoTrack(double timelineContentW) {
     if (widget.timeline.isEmpty) {
       return GestureDetector(
         onTap: widget.onTapAddMedia,
@@ -395,14 +419,19 @@ class _NleTimelineState extends State<NleTimeline> {
       );
     }
 
-    final children = <Widget>[];
+    // Build exact time-proportional clip blocks (0px horizontal gap so V1 matches Ruler, T1, A1, A2, & Playhead!)
+    final clipWidgets = <Widget>[];
+    final transitionOverlays = <Widget>[];
+    var cursorX = 0.0;
+
     for (var i = 0; i < widget.timeline.length; i++) {
       final clip = widget.timeline[i];
       final selected = clip.id == widget.selectedClipId;
-      final clipW = math.max(36.0, clip.timelineDuration * _pxPerSec);
+      final clipW = math.max(4.0, clip.timelineDuration * _pxPerSec);
 
-      children.add(
+      clipWidgets.add(
         _FilmstripClipBlock(
+          key: ValueKey<String>(clip.id),
           clip: clip,
           width: clipW,
           pxPerSec: _pxPerSec,
@@ -411,27 +440,41 @@ class _NleTimelineState extends State<NleTimeline> {
             HapticFeedback.selectionClick();
             widget.onSelectClip(selected ? null : clip.id);
           },
+          onTrimStart: () {
+            if (mounted) setState(() => _isTrimming = true);
+            widget.onTrimStart();
+          },
           onTrimLive: widget.onTrimClipLive,
-          onTrimCommit: widget.onTrimClipCommit,
+          onTrimCommit: (updated) {
+            if (mounted) setState(() => _isTrimming = false);
+            widget.onTrimClipCommit(updated);
+          },
+          onTrimCancel: () {
+            if (mounted) setState(() => _isTrimming = false);
+          },
         ),
       );
 
-      // Transition Diamond Button ◇ between clips (Premiere Pro / CapCut signature!)
+      cursorX += clipW;
+
+      // Transition Diamond Button ◇ overlaid centered on clip boundary (zero horizontal shift!)
       if (i < widget.timeline.length - 1) {
         final nextClip = widget.timeline[i + 1];
         final hasTrans = nextClip.transition != 'hard_cut';
-        children.add(
-          Transform.translate(
-            offset: const Offset(0, 0),
+        final boundaryX = cursorX;
+        transitionOverlays.add(
+          Positioned(
+            left: boundaryX - 11,
+            top: 19,
+            width: 22,
+            height: 24,
             child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
               onTap: () {
                 HapticFeedback.selectionClick();
                 widget.onTapTransition(nextClip.id);
               },
-              child: Container(
-                width: 20,
-                height: 54,
-                alignment: Alignment.center,
+              child: Center(
                 child: Container(
                   width: 18,
                   height: 18,
@@ -442,6 +485,12 @@ class _NleTimelineState extends State<NleTimeline> {
                       color: hasTrans ? Colors.white : AppTheme.hairline,
                       width: 1.0,
                     ),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Colors.black54,
+                        blurRadius: 4,
+                      ),
+                    ],
                   ),
                   child: Icon(
                     hasTrans ? Icons.auto_awesome_rounded : Icons.compare_arrows_rounded,
@@ -456,32 +505,46 @@ class _NleTimelineState extends State<NleTimeline> {
       }
     }
 
-    // End "+" button to append more footage
-    children.add(
-      Padding(
-        padding: const EdgeInsets.only(left: 8),
-        child: GestureDetector(
-          onTap: () {
-            HapticFeedback.lightImpact();
-            widget.onTapAddMedia();
-          },
-          child: Container(
-            width: 44,
-            height: 52,
-            decoration: BoxDecoration(
-              color: AppTheme.cardDark,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: AppTheme.hairline),
+    final trackW = math.max(timelineContentW, cursorX) + 56.0;
+    return SizedBox(
+      width: trackW,
+      height: 62,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Positioned(
+            left: 0,
+            top: 4,
+            height: 54,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                ...clipWidgets,
+                Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: GestureDetector(
+                    onTap: () {
+                      HapticFeedback.lightImpact();
+                      widget.onTapAddMedia();
+                    },
+                    child: Container(
+                      width: 44,
+                      height: 52,
+                      decoration: BoxDecoration(
+                        color: AppTheme.cardDark,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: AppTheme.hairline),
+                      ),
+                      child: const Icon(Icons.add_rounded, color: AppTheme.cinemaAmber, size: 22),
+                    ),
+                  ),
+                ),
+              ],
             ),
-            child: const Icon(Icons.add_rounded, color: AppTheme.cinemaAmber, size: 22),
           ),
-        ),
+          ...transitionOverlays,
+        ],
       ),
-    );
-
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: children,
     );
   }
 
@@ -638,6 +701,7 @@ class _TrackHeaderCell extends StatelessWidget {
   final double height;
   final Color color;
   final bool muted;
+  final bool compactHorizontal;
   final VoidCallback? onTapMute;
 
   const _TrackHeaderCell({
@@ -645,12 +709,31 @@ class _TrackHeaderCell extends StatelessWidget {
     required this.height,
     required this.color,
     this.muted = false,
+    this.compactHorizontal = false,
     this.onTapMute,
   });
 
   @override
   Widget build(BuildContext context) {
+    final labelText = Text(
+      label,
+      maxLines: 1,
+      style: AppTheme.monoStyle(
+        color: muted ? AppTheme.textMuted : color,
+        fontSize: 8.5,
+        fontWeight: FontWeight.w800,
+      ),
+    );
+    final muteIcon = onTapMute != null
+        ? Icon(
+            muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+            size: 11,
+            color: muted ? AppTheme.cinemaRed : AppTheme.textMuted,
+          )
+        : null;
+
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: onTapMute == null
           ? null
           : () {
@@ -659,25 +742,24 @@ class _TrackHeaderCell extends StatelessWidget {
             },
       child: SizedBox(
         height: height,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Text(
-              label,
-              style: AppTheme.monoStyle(
-                color: muted ? AppTheme.textMuted : color,
-                fontSize: 8.5,
-                fontWeight: FontWeight.w800,
+        child: compactHorizontal
+            ? Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  labelText,
+                  if (muteIcon != null) ...[
+                    const SizedBox(width: 2),
+                    muteIcon,
+                  ],
+                ],
+              )
+            : Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  labelText,
+                  if (muteIcon != null) muteIcon,
+                ],
               ),
-            ),
-            if (onTapMute != null)
-              Icon(
-                muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
-                size: 12,
-                color: muted ? AppTheme.cinemaRed : AppTheme.textMuted,
-              ),
-          ],
-        ),
       ),
     );
   }
@@ -689,17 +771,22 @@ class _FilmstripClipBlock extends StatefulWidget {
   final double pxPerSec;
   final bool selected;
   final VoidCallback onTap;
+  final VoidCallback onTrimStart;
   final void Function(TimelineClip updated) onTrimLive;
   final void Function(TimelineClip updated) onTrimCommit;
+  final VoidCallback onTrimCancel;
 
   const _FilmstripClipBlock({
+    super.key,
     required this.clip,
     required this.width,
     required this.pxPerSec,
     required this.selected,
     required this.onTap,
+    required this.onTrimStart,
     required this.onTrimLive,
     required this.onTrimCommit,
+    required this.onTrimCancel,
   });
 
   @override
@@ -831,32 +918,44 @@ class _FilmstripClipBlockState extends State<_FilmstripClipBlock> {
             ),
 
             // Direct Draggable Left & Right Trim Handles (when selected — CapCut/Premiere!)
-            if (widget.selected) ...[
+            if (widget.selected && widget.width >= 26.0) ...[
               Positioned(
                 left: 0,
                 top: 0,
                 bottom: 0,
-                width: 14,
+                width: math.min(18.0, math.max(10.0, widget.width * 0.25)),
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onHorizontalDragStart: (_) {
                     HapticFeedback.selectionClick();
                     _trimDraft = widget.clip;
+                    widget.onTrimStart();
                   },
                   onHorizontalDragUpdate: (d) {
                     final cur = _trimDraft ?? widget.clip;
                     final dtSrc = (d.delta.dx / widget.pxPerSec) * cur.speed;
-                    final nextStart = (cur.sourceStart + dtSrc)
-                        .clamp(0.0, cur.sourceEnd - 0.35);
+                    final maxStart = math.max(0.0, cur.sourceEnd - 0.20);
+                    final nextStart = safeClampDouble(
+                      cur.sourceStart + dtSrc,
+                      0.0,
+                      maxStart,
+                    );
                     final next = cur.copyWith(sourceStart: nextStart);
                     setState(() => _trimDraft = next);
                     widget.onTrimLive(next);
                   },
                   onHorizontalDragEnd: (_) {
-                    if (_trimDraft != null) {
-                      widget.onTrimCommit(_trimDraft!);
-                      setState(() => _trimDraft = null);
+                    final committed = _trimDraft;
+                    setState(() => _trimDraft = null);
+                    if (committed != null) {
+                      widget.onTrimCommit(committed);
+                    } else {
+                      widget.onTrimCancel();
                     }
+                  },
+                  onHorizontalDragCancel: () {
+                    setState(() => _trimDraft = null);
+                    widget.onTrimCancel();
                   },
                   child: Container(
                     color: AppTheme.cinemaAmber,
@@ -876,27 +975,39 @@ class _FilmstripClipBlockState extends State<_FilmstripClipBlock> {
                 right: 0,
                 top: 0,
                 bottom: 0,
-                width: 14,
+                width: math.min(18.0, math.max(10.0, widget.width * 0.25)),
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onHorizontalDragStart: (_) {
                     HapticFeedback.selectionClick();
                     _trimDraft = widget.clip;
+                    widget.onTrimStart();
                   },
                   onHorizontalDragUpdate: (d) {
                     final cur = _trimDraft ?? widget.clip;
                     final dtSrc = (d.delta.dx / widget.pxPerSec) * cur.speed;
-                    final nextEnd = (cur.sourceEnd + dtSrc)
-                        .clamp(cur.sourceStart + 0.35, cur.sourceDuration);
+                    final minEnd = math.min(cur.sourceDuration, cur.sourceStart + 0.20);
+                    final nextEnd = safeClampDouble(
+                      cur.sourceEnd + dtSrc,
+                      minEnd,
+                      cur.sourceDuration,
+                    );
                     final next = cur.copyWith(sourceEnd: nextEnd);
                     setState(() => _trimDraft = next);
                     widget.onTrimLive(next);
                   },
                   onHorizontalDragEnd: (_) {
-                    if (_trimDraft != null) {
-                      widget.onTrimCommit(_trimDraft!);
-                      setState(() => _trimDraft = null);
+                    final committed = _trimDraft;
+                    setState(() => _trimDraft = null);
+                    if (committed != null) {
+                      widget.onTrimCommit(committed);
+                    } else {
+                      widget.onTrimCancel();
                     }
+                  },
+                  onHorizontalDragCancel: () {
+                    setState(() => _trimDraft = null);
+                    widget.onTrimCancel();
                   },
                   child: Container(
                     color: AppTheme.cinemaAmber,
@@ -926,13 +1037,13 @@ class _SafeThumb extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final file = File(path);
-    if (!file.existsSync()) return const SizedBox.shrink();
+    if (path.isEmpty) return const SizedBox.shrink();
     return Image.file(
-      file,
+      File(path),
       fit: BoxFit.cover,
       height: double.infinity,
       gaplessPlayback: true,
+      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
     );
   }
 }
@@ -941,11 +1052,13 @@ class _TimeRulerPainter extends CustomPainter {
   final double totalSec;
   final double pxPerSec;
   final MusicAnalysis? music;
+  final double musicStartSec;
 
   const _TimeRulerPainter({
     required this.totalSec,
     required this.pxPerSec,
     required this.music,
+    required this.musicStartSec,
   });
 
   @override
@@ -979,17 +1092,20 @@ class _TimeRulerPainter extends CustomPainter {
       }
     }
 
-    // Music Beat Dots & DROP diamond on ruler!
+    // Music Beat Dots & DROP diamond shifted accurately by musicStartSec!
     final m = music;
     if (m != null) {
       final beatDot = Paint()..color = AppTheme.cinemaCyan.withValues(alpha: 0.75);
       for (final b in m.beats) {
-        final bx = b * pxPerSec;
+        final shifted = b - musicStartSec;
+        if (shifted < 0.0) continue;
+        final bx = shifted * pxPerSec;
         if (bx > size.width) break;
         canvas.drawCircle(Offset(bx, size.height - 3), 1.6, beatDot);
       }
-      final dropX = m.dropSec * pxPerSec;
-      if (dropX <= size.width) {
+      final dropShifted = m.dropSec - musicStartSec;
+      final dropX = dropShifted * pxPerSec;
+      if (dropShifted >= 0.0 && dropX <= size.width) {
         final flag = Path()
           ..moveTo(dropX, 11)
           ..lineTo(dropX + 5, 16)
@@ -1005,7 +1121,8 @@ class _TimeRulerPainter extends CustomPainter {
   bool shouldRepaint(covariant _TimeRulerPainter oldDelegate) =>
       oldDelegate.totalSec != totalSec ||
       oldDelegate.pxPerSec != pxPerSec ||
-      oldDelegate.music != music;
+      oldDelegate.music != music ||
+      oldDelegate.musicStartSec != musicStartSec;
 }
 
 class _TimelineWaveformPainter extends CustomPainter {

@@ -23,11 +23,11 @@ class NativeEngineService {
         renderProgress.value = v.clamp(0.0, 1.0);
       } else if (call.method == 'playerState' && call.arguments is Map) {
         final m = call.arguments as Map;
-        final t = ((m['time'] as num?) ?? 0.0).toDouble();
-        final d = ((m['duration'] as num?) ?? 0.0).toDouble();
+        final rawT = ((m['time'] as num?) ?? 0.0).toDouble();
+        final rawD = ((m['duration'] as num?) ?? 0.0).toDouble();
         final p = (m['isPlaying'] as bool?) ?? false;
-        playheadSec.value = t;
-        previewDuration.value = d;
+        playheadSec.value = rawT.isFinite && rawT >= 0.0 ? rawT : 0.0;
+        previewDuration.value = rawD.isFinite && rawD >= 0.0 ? rawD : 0.0;
         isPlaying.value = p;
       }
       return null;
@@ -48,6 +48,7 @@ class NativeEngineService {
       'fps': polish.fps,
       'colorProfile': polish.colorProfile,
       'letterbox': polish.letterbox,
+      'masterFade': polish.masterFade,
       'filmGrain': polish.filmGrain,
       'vignette': polish.vignette,
       'cinemaContrast': polish.cinemaContrast,
@@ -91,8 +92,11 @@ class NativeEngineService {
           seekTo: seekTo,
         ),
       );
-      if (raw != null) {
-        previewDuration.value = ((raw['duration'] as num?) ?? 0.0).toDouble();
+      if (raw != null && raw['stale'] != true) {
+        final dur = ((raw['duration'] as num?) ?? 0.0).toDouble();
+        if (dur.isFinite && dur >= 0.0) {
+          previewDuration.value = dur;
+        }
       }
     } catch (_) {}
   }
@@ -125,11 +129,13 @@ class NativeEngineService {
 
   Future<void> playerSeek(double seconds, {bool exact = false}) async {
     ensureBound();
-    playheadSec.value = seconds.clamp(0.0, previewDuration.value > 0 ? previewDuration.value : 600.0);
+    final maxDur = previewDuration.value > 0 ? previewDuration.value : 600.0;
+    final clamped = safeClampDouble(seconds, 0.0, maxDur);
+    playheadSec.value = clamped;
     try {
       await _channel.invokeMethod<dynamic>(
         'playerSeek',
-        <String, dynamic>{'seconds': seconds, 'exact': exact},
+        <String, dynamic>{'seconds': clamped, 'exact': exact},
       );
     } catch (_) {}
   }
@@ -230,7 +236,7 @@ class NativeEngineService {
     return AnalyzedClip.fromNative(id: id, name: name, raw: raw);
   }
 
-  Future<({String path, double duration, int width, int height})> renderTimeline({
+  Future<({String path, double duration, int width, int height, bool savedToPhotos, String? saveError})> renderTimeline({
     required List<TimelineClip> clips,
     required GlobalPolish polish,
     String? musicPath,
@@ -250,11 +256,14 @@ class NativeEngineService {
     if (raw == null || raw['path'] is! String) {
       throw Exception('Render timeline gagal.');
     }
+    final rawSaveErr = (raw['saveError'] as String?)?.trim();
     return (
       path: raw['path'] as String,
       duration: ((raw['duration'] as num?) ?? 0.0).toDouble(),
       width: ((raw['width'] as num?) ?? 1080).toInt(),
       height: ((raw['height'] as num?) ?? 1920).toInt(),
+      savedToPhotos: (raw['savedToPhotos'] as bool?) ?? false,
+      saveError: (rawSaveErr == null || rawSaveErr.isEmpty) ? null : rawSaveErr,
     );
   }
 

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -41,16 +43,18 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
   _ActivePanel _panel = _ActivePanel.none;
   String? _transitionTargetClipId;
 
-  String _fmtTime(double sec) {
+  String _fmtTime(double sec, int fps) {
     final safe = sec.isFinite && sec > 0 ? sec : 0.0;
+    final safeFps = fps >= 24 ? fps : 24;
     final m = (safe ~/ 60).toString().padLeft(2, '0');
     final s = (safe.floor() % 60).toString().padLeft(2, '0');
-    final f = ((safe - safe.floor()) * 24).floor().toString().padLeft(2, '0');
+    final f = ((safe - safe.floor()) * safeFps).floor().clamp(0, safeFps - 1).toString().padLeft(2, '0');
     return '$m:$s:$f';
   }
 
   void _openMusicLabPage() {
     HapticFeedback.selectionClick();
+    ref.read(nativeEngineProvider).playerPause();
     final s = AppStrings.of(context);
     Navigator.of(context).push(
       CupertinoPageRoute<void>(
@@ -75,6 +79,7 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
 
   void _openExportsPage() {
     HapticFeedback.selectionClick();
+    ref.read(nativeEngineProvider).playerPause();
     final s = AppStrings.of(context);
     Navigator.of(context).push(
       CupertinoPageRoute<void>(
@@ -99,6 +104,7 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
 
   void _openBrainPage() {
     HapticFeedback.selectionClick();
+    ref.read(nativeEngineProvider).playerPause();
     final s = AppStrings.of(context);
     Navigator.of(context).push(
       CupertinoPageRoute<void>(
@@ -124,6 +130,7 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
   void _openExportSheet() {
     final s = AppStrings.of(context);
     final st = ref.read(cineCutProvider);
+    ref.read(nativeEngineProvider).playerPause();
     if (st.timeline.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -186,27 +193,39 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
                         _ExportChoice(
                           label: '1080P HD',
                           selected: p.resolution == '1080p',
-                          onTap: () => notifier.updatePolish(p.copyWith(resolution: '1080p')),
+                          onTap: () => notifier.updatePolish(
+                            p.copyWith(resolution: '1080p'),
+                            syncPreview: false,
+                          ),
                         ),
                         const SizedBox(width: 8),
                         _ExportChoice(
                           label: '4K ULTRA',
                           selected: p.resolution == '4k',
-                          onTap: () => notifier.updatePolish(p.copyWith(resolution: '4k')),
+                          onTap: () => notifier.updatePolish(
+                            p.copyWith(resolution: '4k'),
+                            syncPreview: false,
+                          ),
                         ),
                         const Spacer(),
                         _ExportChoice(
                           label: 'SAFE sRGB',
                           selected: p.colorProfile == 'srgb',
                           accent: AppTheme.cinemaGreen,
-                          onTap: () => notifier.updatePolish(p.copyWith(colorProfile: 'srgb')),
+                          onTap: () => notifier.updatePolish(
+                            p.copyWith(colorProfile: 'srgb'),
+                            syncPreview: false,
+                          ),
                         ),
                         const SizedBox(width: 6),
                         _ExportChoice(
                           label: 'DISPLAY P3',
                           selected: p.colorProfile == 'p3',
                           accent: AppTheme.cinemaCyan,
-                          onTap: () => notifier.updatePolish(p.copyWith(colorProfile: 'p3')),
+                          onTap: () => notifier.updatePolish(
+                            p.copyWith(colorProfile: 'p3'),
+                            syncPreview: false,
+                          ),
                         ),
                       ],
                     ),
@@ -222,6 +241,30 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
                       value: saveToPhotos,
                       onChanged: (v) => setModal(() => saveToPhotos = v),
                     ),
+                    if (liveSt.errorMessage != null) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: AppTheme.cinemaRed.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: AppTheme.cinemaRed.withValues(alpha: 0.6)),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.error_outline, size: 15, color: AppTheme.cinemaRed),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                liveSt.errorMessage!,
+                                style: const TextStyle(color: Colors.white, fontSize: 11.5),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 12),
                     if (liveSt.busyRendering)
                       ValueListenableBuilder<double>(
@@ -259,18 +302,29 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
                         child: ElevatedButton.icon(
                           onPressed: () async {
                             HapticFeedback.mediumImpact();
-                            final outPath = await notifier.renderCurrentTimeline(
+                            final out = await notifier.renderCurrentTimeline(
                               saveToPhotos: saveToPhotos,
                               isId: s.isId,
                             );
-                            if (!ctx.mounted || outPath == null) return;
+                            if (!ctx.mounted || out == null) return;
                             Navigator.of(ctx).pop();
                             if (!mounted) return;
+                            if (saveToPhotos && !out.savedToPhotos && out.saveError != null) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    s.isId
+                                        ? 'Export sukses, tapi gagal simpan ke Photos: ${out.saveError}'
+                                        : 'Export succeeded, but saving to Photos failed: ${out.saveError}',
+                                  ),
+                                ),
+                              );
+                            }
                             await Navigator.of(context).push(
                               CupertinoPageRoute<void>(
                                 builder: (_) => VideoPreviewScreen(
-                                  videoPath: outPath,
-                                  alreadySavedToPhotos: saveToPhotos,
+                                  videoPath: out.path,
+                                  alreadySavedToPhotos: out.savedToPhotos,
                                 ),
                               ),
                             );
@@ -308,12 +362,16 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
     final engine = ref.watch(nativeEngineProvider);
     final selectedClip = st.selectedClip;
 
+    final hasTransitionTarget = _transitionTargetClipId != null &&
+        st.timeline.any((c) => c.id == _transitionTargetClipId);
+
     // Auto-close clip panels if clip was deselected/deleted
-    if (selectedClip == null &&
-        (_panel == _ActivePanel.clipColor ||
-            _panel == _ActivePanel.clipTransform ||
-            _panel == _ActivePanel.clipSpeed ||
-            _panel == _ActivePanel.clipAudio)) {
+    if ((selectedClip == null &&
+            (_panel == _ActivePanel.clipColor ||
+                _panel == _ActivePanel.clipTransform ||
+                _panel == _ActivePanel.clipSpeed ||
+                _panel == _ActivePanel.clipAudio)) ||
+        (_panel == _ActivePanel.clipTransition && !hasTransitionTarget && selectedClip == null)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) setState(() => _panel = _ActivePanel.none);
       });
@@ -322,8 +380,14 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
     return Scaffold(
       backgroundColor: AppTheme.backgroundBlack,
       body: SafeArea(
-        child: Column(
-          children: [
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final compactInspectorH = math.min(
+              256.0,
+              math.max(152.0, constraints.maxHeight - 160.0),
+            );
+            return Column(
+              children: [
             // -----------------------------------------------------------------
             // 1. TOP NLE HEADER BAR (Exports | Spec | Scope | SafeZone | Brain | EXPORT)
             // -----------------------------------------------------------------
@@ -529,7 +593,7 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
                               border: Border.all(color: AppTheme.hairline, width: 0.7),
                             ),
                             child: Text(
-                              '${_fmtTime(cur)} / ${_fmtTime(st.totalTimelineDuration)}',
+                              '${_fmtTime(cur, st.polish.fps)} / ${_fmtTime(st.totalTimelineDuration, st.polish.fps)}',
                               style: AppTheme.monoStyle(
                                 color: AppTheme.textPrimary,
                                 fontSize: 9.5,
@@ -572,7 +636,12 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
                   _TransportBtn(
                     icon: Icons.skip_previous_rounded,
                     enabled: st.timeline.isNotEmpty,
-                    onTap: () => engine.playerStepFrame(-1),
+                    onTap: () async {
+                      await engine.playerStepFrame(-1);
+                      if (st.showLiveScope) {
+                        await engine.refreshLiveScope(engine.playheadSec.value);
+                      }
+                    },
                   ),
                   ValueListenableBuilder<bool>(
                     valueListenable: engine.isPlaying,
@@ -608,7 +677,12 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
                   _TransportBtn(
                     icon: Icons.skip_next_rounded,
                     enabled: st.timeline.isNotEmpty,
-                    onTap: () => engine.playerStepFrame(1),
+                    onTap: () async {
+                      await engine.playerStepFrame(1);
+                      if (st.showLiveScope) {
+                        await engine.refreshLiveScope(engine.playheadSec.value);
+                      }
+                    },
                   ),
                   const Spacer(),
                   // Quick Razor Split at Playhead
@@ -672,11 +746,13 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
 
             // -----------------------------------------------------------------
             // 4. ACTIVE INSPECTOR DRAWER OR 4-TRACK FILMSTRIP MAGNETIC TIMELINE
+            //    (Keep NleTimeline mounted via Offstage so scroll position never resets!)
             // -----------------------------------------------------------------
             if (_panel != _ActivePanel.none)
-              _buildActivePanel(st, selectedClip)
-            else
-              SizedBox(
+              _buildActivePanel(st, selectedClip, compactInspectorH),
+            Offstage(
+              offstage: _panel != _ActivePanel.none,
+              child: SizedBox(
                 height: 196,
                 child: NleTimeline(
                   timeline: st.timeline,
@@ -693,11 +769,12 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
                     }
                   },
                   onSelectClip: notifier.selectClip,
+                  onTrimStart: notifier.pushHistoryCheckpoint,
                   onTrimClipLive: (c) =>
                       notifier.updateTimelineClip(c, recordHistory: false),
                   onTrimClipCommit: (c) => notifier.updateTimelineClip(
                     c,
-                    recordHistory: true,
+                    recordHistory: false,
                     immediatePreview: true,
                   ),
                   onTapTransition: (clipId) {
@@ -712,15 +789,19 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
                   onTapMusicTrack: _openMusicLabPage,
                   onToggleClipAudioMute: () => notifier.updatePolish(
                     st.polish.copyWith(clipAudioMuted: !st.polish.clipAudioMuted),
+                    recordHistory: true,
                   ),
                   onToggleMusicMute: () => notifier.updatePolish(
                     st.polish.copyWith(musicMuted: !st.polish.musicMuted),
+                    recordHistory: true,
                   ),
                   onToggleSfxMute: () => notifier.updatePolish(
                     st.polish.copyWith(sfxMuted: !st.polish.sfxMuted),
+                    recordHistory: true,
                   ),
                 ),
               ),
+            ),
 
             // -----------------------------------------------------------------
             // 5. CONTEXTUAL BOTTOM TOOL DOCK (CapCut × Premiere Pro × DaVinci)
@@ -736,19 +817,25 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
                   : _buildProjectDock(st, notifier, s),
             ),
           ],
+        );
+          },
         ),
       ),
     );
   }
 
-  Widget _buildActivePanel(CineCutState st, TimelineClip? selectedClip) {
+  Widget _buildActivePanel(
+    CineCutState st,
+    TimelineClip? selectedClip,
+    double inspectorHeight,
+  ) {
     void close() => setState(() => _panel = _ActivePanel.none);
 
     switch (_panel) {
       case _ActivePanel.aiDirector:
-        return AiDirectorPanel(onClose: close);
+        return AiDirectorPanel(onClose: close, height: inspectorHeight);
       case _ActivePanel.title:
-        return TitleTrackPanel(onClose: close);
+        return TitleTrackPanel(onClose: close, height: inspectorHeight);
       case _ActivePanel.globalLook:
         return GlobalLookPanel(onClose: close);
       case _ActivePanel.ratio:
@@ -762,21 +849,21 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
           },
         );
       case _ActivePanel.clipColor:
-        if (selectedClip == null) return const SizedBox(height: 196);
+        if (selectedClip == null) return const SizedBox.shrink();
         return DaVinciColorPanel(clip: selectedClip, onClose: close);
       case _ActivePanel.clipTransform:
-        if (selectedClip == null) return const SizedBox(height: 196);
+        if (selectedClip == null) return const SizedBox.shrink();
         return PremiereTransformPanel(clip: selectedClip, onClose: close);
       case _ActivePanel.clipSpeed:
-        if (selectedClip == null) return const SizedBox(height: 196);
+        if (selectedClip == null) return const SizedBox.shrink();
         return SpeedControlPanel(clip: selectedClip, onClose: close);
       case _ActivePanel.clipTransition:
         final matches = st.timeline.where((c) => c.id == _transitionTargetClipId);
         final target = matches.isNotEmpty ? matches.first : selectedClip;
-        if (target == null) return const SizedBox(height: 196);
+        if (target == null) return const SizedBox.shrink();
         return TransitionPickerPanel(clip: target, onClose: close);
       case _ActivePanel.clipAudio:
-        if (selectedClip == null) return const SizedBox(height: 196);
+        if (selectedClip == null) return const SizedBox.shrink();
         return ClipAudioPanel(clip: selectedClip, onClose: close);
       case _ActivePanel.none:
         return const SizedBox.shrink();
@@ -869,7 +956,24 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
           icon: Icons.content_cut_rounded,
           label: 'Split',
           accent: AppTheme.cinemaAmber,
-          onTap: () => notifier.splitAtPlayhead(engine.playheadSec.value as double),
+          onTap: () {
+            final ok = notifier.splitAtPlayhead(
+              engine.playheadSec.value as double,
+              requiredClipId: clip.id,
+            );
+            if (!ok && mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    s.isId
+                        ? 'Geser playhead ke dalam klip "${clip.name}" untuk Split.'
+                        : 'Move playhead inside "${clip.name}" to Split.',
+                  ),
+                  duration: const Duration(seconds: 2),
+                ),
+              );
+            }
+          },
         ),
         _DockTool(
           icon: Icons.color_lens_outlined,
@@ -886,17 +990,18 @@ class _NleWorkspaceScreenState extends ConsumerState<NleWorkspaceScreen> {
           onTap: () => setState(() => _panel =
               _panel == _ActivePanel.clipSpeed ? _ActivePanel.none : _ActivePanel.clipSpeed),
         ),
-        _DockTool(
-          icon: Icons.auto_awesome_motion_rounded,
-          label: 'Trans',
-          active: _panel == _ActivePanel.clipTransition,
-          onTap: () => setState(() {
-            _transitionTargetClipId = clip.id;
-            _panel = _panel == _ActivePanel.clipTransition
-                ? _ActivePanel.none
-                : _ActivePanel.clipTransition;
-          }),
-        ),
+        if (idx > 0)
+          _DockTool(
+            icon: Icons.auto_awesome_motion_rounded,
+            label: 'Trans',
+            active: _panel == _ActivePanel.clipTransition,
+            onTap: () => setState(() {
+              _transitionTargetClipId = clip.id;
+              _panel = _panel == _ActivePanel.clipTransition
+                  ? _ActivePanel.none
+                  : _ActivePanel.clipTransition;
+            }),
+          ),
         _DockTool(
           icon: Icons.crop_rotate_rounded,
           label: 'Motion',

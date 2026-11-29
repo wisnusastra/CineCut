@@ -66,11 +66,13 @@ private final class CineCutPlayerViewFactory: NSObject, FlutterPlatformViewFacto
 
 private final class CineCutPlayerController {
   let player = AVPlayer()
+  private let stateLock = NSLock()
   private var timeObserver: Any?
   private var endObserver: NSObjectProtocol?
   private var isSeekInProgress = false
   private var chaseTime: CMTime = .zero
   private var pendingExactSeek = false
+  private var loadGeneration: Int = 0
   private var currentDuration: Double = 0.0
   private var currentFps: Int = 24
   private var activeComposition: AVMutableComposition?
@@ -99,7 +101,10 @@ private final class CineCutPlayerController {
       let sec = CMTimeGetSeconds(time)
       guard sec.isFinite else { return }
       let playing = self.player.rate != 0
-      self.onPlayerState?(max(0.0, sec), self.currentDuration, playing)
+      self.stateLock.lock()
+      let dur = self.currentDuration
+      self.stateLock.unlock()
+      self.onPlayerState?(max(0.0, sec), dur, playing)
     }
     endObserver = NotificationCenter.default.addObserver(
       forName: .AVPlayerItemDidPlayToEndTime,
@@ -110,7 +115,10 @@ private final class CineCutPlayerController {
             let item = note.object as? AVPlayerItem,
             item === self.player.currentItem else { return }
       self.player.pause()
-      self.onPlayerState?(self.currentDuration, self.currentDuration, false)
+      self.stateLock.lock()
+      let dur = self.currentDuration
+      self.stateLock.unlock()
+      self.onPlayerState?(dur, dur, false)
     }
   }
 
@@ -130,48 +138,69 @@ private final class CineCutPlayerController {
     item.videoComposition = videoComp
     item.audioMix = audioMix
 
+    loadGeneration += 1
+    let myGen = loadGeneration
+    isSeekInProgress = false
+
+    stateLock.lock()
     activeComposition = composition
     activeVideoComp = videoComp
     currentDuration = duration
     currentFps = max(24, fps)
+    stateLock.unlock()
 
     player.replaceCurrentItem(with: item)
     let target = CMTime(seconds: clampedSec, preferredTimescale: 600)
     player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-      guard let self = self else { return }
+      guard let self = self, myGen == self.loadGeneration else { return }
       if wasPlaying {
         self.player.play()
       }
-      self.onPlayerState?(clampedSec, self.currentDuration, self.player.rate != 0)
+      self.onPlayerState?(clampedSec, duration, self.player.rate != 0)
     }
   }
 
   func clear() {
+    loadGeneration += 1
+    isSeekInProgress = false
     player.pause()
     player.replaceCurrentItem(with: nil)
+    stateLock.lock()
     activeComposition = nil
     activeVideoComp = nil
     currentDuration = 0.0
+    stateLock.unlock()
     onPlayerState?(0.0, 0.0, false)
   }
 
   func play(rate: Float = 1.0) {
     guard player.currentItem != nil else { return }
+    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+    try? AVAudioSession.sharedInstance().setActive(true)
+    stateLock.lock()
+    let dur = currentDuration
+    stateLock.unlock()
     let cur = CMTimeGetSeconds(player.currentTime())
-    if cur.isFinite && currentDuration > 0.2 && cur >= currentDuration - 0.08 {
+    if cur.isFinite && dur > 0.2 && cur >= dur - 0.08 {
+      let myGen = loadGeneration
       player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-        self?.player.rate = rate
+        guard let self = self, myGen == self.loadGeneration else { return }
+        self.player.rate = rate
       }
+      onPlayerState?(0.0, dur, true)
     } else {
       player.rate = rate
+      onPlayerState?(max(0.0, cur.isFinite ? cur : 0.0), dur, true)
     }
-    onPlayerState?(max(0.0, cur.isFinite ? cur : 0.0), currentDuration, true)
   }
 
   func pause() {
     player.pause()
+    stateLock.lock()
+    let dur = currentDuration
+    stateLock.unlock()
     let cur = CMTimeGetSeconds(player.currentTime())
-    onPlayerState?(max(0.0, cur.isFinite ? cur : 0.0), currentDuration, false)
+    onPlayerState?(max(0.0, cur.isFinite ? cur : 0.0), dur, false)
   }
 
   func scrub(to seconds: Double, exact: Bool) {
@@ -179,7 +208,10 @@ private final class CineCutPlayerController {
     if player.rate != 0 {
       player.pause()
     }
-    let clamped = min(max(0.0, seconds), max(0.0, currentDuration))
+    stateLock.lock()
+    let dur = currentDuration
+    stateLock.unlock()
+    let clamped = min(max(0.0, seconds), max(0.0, dur))
     chaseTime = CMTime(seconds: clamped, preferredTimescale: 600)
     pendingExactSeek = exact
     if !isSeekInProgress {
@@ -190,11 +222,15 @@ private final class CineCutPlayerController {
   func stepFrame(delta: Int) {
     guard player.currentItem != nil else { return }
     player.pause()
+    stateLock.lock()
+    let dur = currentDuration
+    let fps = currentFps
+    stateLock.unlock()
     let cur = CMTimeGetSeconds(player.currentTime())
-    let step = Double(delta) / Double(max(24, currentFps))
-    let target = min(max(0.0, (cur.isFinite ? cur : 0.0) + step), max(0.0, currentDuration))
+    let step = Double(delta) / Double(max(24, fps))
+    let target = min(max(0.0, (cur.isFinite ? cur : 0.0) + step), max(0.0, dur))
     scrub(to: target, exact: true)
-    onPlayerState?(target, currentDuration, false)
+    onPlayerState?(target, dur, false)
   }
 
   private func trySeekToChaseTime() {
@@ -203,29 +239,38 @@ private final class CineCutPlayerController {
       return
     }
     isSeekInProgress = true
+    let myGen = loadGeneration
     let target = chaseTime
     let useExact = pendingExactSeek
     let tol = useExact ? CMTime.zero : CMTime(seconds: 0.06, preferredTimescale: 600)
     player.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
-      guard let self = self else { return }
+      guard let self = self, myGen == self.loadGeneration else { return }
       self.isSeekInProgress = false
       if CMTimeCompare(target, self.chaseTime) != 0 || (self.pendingExactSeek && !useExact) {
         self.trySeekToChaseTime()
       } else {
         let finalSec = CMTimeGetSeconds(self.chaseTime)
-        self.onPlayerState?(finalSec.isFinite ? finalSec : 0.0, self.currentDuration, self.player.rate != 0)
+        self.stateLock.lock()
+        let dur = self.currentDuration
+        self.stateLock.unlock()
+        self.onPlayerState?(finalSec.isFinite ? finalSec : 0.0, dur, self.player.rate != 0)
       }
     }
   }
 
   func snapshotScope(at seconds: Double, context: CIContext) -> [String: Any]? {
-    guard let comp = activeComposition, let vComp = activeVideoComp else { return nil }
+    stateLock.lock()
+    let comp = activeComposition
+    let vComp = activeVideoComp
+    let dur = currentDuration
+    stateLock.unlock()
+    guard let comp = comp, let vComp = vComp else { return nil }
     let gen = AVAssetImageGenerator(asset: comp)
     gen.videoComposition = vComp
     gen.maximumSize = CGSize(width: 160, height: 160)
     gen.requestedTimeToleranceBefore = CMTime(seconds: 0.15, preferredTimescale: 600)
     gen.requestedTimeToleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
-    let ts = CMTime(seconds: min(max(0.0, seconds), max(0.0, currentDuration)), preferredTimescale: 600)
+    let ts = CMTime(seconds: min(max(0.0, seconds), max(0.0, dur)), preferredTimescale: 600)
     guard let cg = try? gen.copyCGImage(at: ts, actualTime: nil) else { return nil }
     let w = cg.width
     let h = cg.height
@@ -294,6 +339,8 @@ private final class CineCutPlayerController {
   private let playerController = CineCutPlayerController()
   private var activeExportSession: AVAssetExportSession?
   private var exportProgressTimer: Timer?
+  private var renderGeneration: Int = 0
+  private var renderCancelled: Bool = false
   private let previewBuildQueue = DispatchQueue(label: "com.cinecut.previewBuild", qos: .userInitiated)
   private var previewBuildGeneration: Int = 0
 
@@ -324,6 +371,11 @@ private final class CineCutPlayerController {
   }
 
   private func registerEngineChannel(with registrar: FlutterApplicationRegistrar) {
+    // Configure AVAudioSession for playback so audio plays even when iPhone Silent switch is ON!
+    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+    try? AVAudioSession.sharedInstance().setActive(true)
+    Self.cleanupOrphanCacheAsync()
+
     // Register Live AVPlayerLayer PlatformView for real-time NLE monitor!
     let viewFactory = CineCutPlayerViewFactory(player: playerController.player)
     registrar.register(viewFactory, withId: "com.cinecut.ios/player_view")
@@ -417,6 +469,7 @@ private final class CineCutPlayerController {
       updateLivePreview(args: args, result: result)
 
     case "clearPreview":
+      previewBuildGeneration += 1
       playerController.clear()
       result(true)
 
@@ -455,6 +508,7 @@ private final class CineCutPlayerController {
       renderTimeline(args: args, result: result)
 
     case "cancelRender":
+      renderCancelled = true
       activeExportSession?.cancelExport()
       activeExportSession = nil
       exportProgressTimer?.invalidate()
@@ -474,6 +528,13 @@ private final class CineCutPlayerController {
     case "deleteFile":
       if let path = args["path"] as? String, !path.isEmpty {
         try? FileManager.default.removeItem(atPath: path)
+        // Clean up matching export thumbnail if present
+        let url = URL(fileURLWithPath: path)
+        let stem = url.deletingPathExtension().lastPathComponent
+        let expThumbCache = Self.cachesSubdir("cinecut_thumbs").appendingPathComponent("EXP_\(stem).jpg")
+        let expThumbLegacy = Self.docsSubdir("cinecut_thumbs").appendingPathComponent("EXP_\(stem).jpg")
+        try? FileManager.default.removeItem(at: expThumbCache)
+        try? FileManager.default.removeItem(at: expThumbLegacy)
       }
       result(true)
 
@@ -482,11 +543,60 @@ private final class CineCutPlayerController {
     }
   }
 
-  private static func docsSubdir(_ name: String) -> URL {
+  private static func docsSubdir(_ name: String, excludeBackup: Bool = false) -> URL {
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-    let dir = docs.appendingPathComponent(name, isDirectory: true)
+    var dir = docs.appendingPathComponent(name, isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    if excludeBackup {
+      var res = URLResourceValues()
+      res.isExcludedFromBackup = true
+      try? dir.setResourceValues(res)
+    }
+    return dir
+  }
+
+  private static func cachesSubdir(_ name: String) -> URL {
+    let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+    let dir = caches.appendingPathComponent(name, isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     return dir
+  }
+
+  /// Deterministic 64-bit FNV-1a hex hash (never crashes on Int.min, stable across app launches).
+  private static func stableHashHex(_ input: String) -> String {
+    var hash: UInt64 = 14695981039346656037
+    for byte in input.utf8 {
+      hash ^= UInt64(byte)
+      hash &*= 1099511628211
+    }
+    return String(format: "%016llx", hash)
+  }
+
+  /// Purges orphaned working media/thumbnails older than 7 days (never touches cinecut_exports).
+  private static func cleanupOrphanCacheAsync() {
+    DispatchQueue.global(qos: .utility).async {
+      let fm = FileManager.default
+      let cutoff = Date().addingTimeInterval(-7.0 * 24.0 * 3600.0)
+      let dirs = [
+        docsSubdir("cinecut_media", excludeBackup: true),
+        docsSubdir("cinecut_audio", excludeBackup: true),
+        docsSubdir("cinecut_thumbs", excludeBackup: true),
+        cachesSubdir("cinecut_thumbs"),
+      ]
+      for dir in dirs {
+        guard let urls = try? fm.contentsOfDirectory(
+          at: dir,
+          includingPropertiesForKeys: [.contentModificationDateKey],
+          options: [.skipsHiddenFiles]
+        ) else { continue }
+        for u in urls {
+          if let mtime = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate),
+             mtime < cutoff {
+            try? fm.removeItem(at: u)
+          }
+        }
+      }
+    }
   }
 
   // MARK: - Live Preview Builder (< 40ms in-memory AVComposition swap!)
@@ -502,14 +612,16 @@ private final class CineCutPlayerController {
         DispatchQueue.main.async {
           if gen == self.previewBuildGeneration {
             self.playerController.clear()
+            result(["duration": 0.0])
+          } else {
+            result(["stale": true])
           }
-          result(["duration": 0.0])
         }
         return
       }
       DispatchQueue.main.async {
         guard gen == self.previewBuildGeneration else {
-          result(["duration": built.totalDuration])
+          result(["stale": true])
           return
         }
         self.playerController.load(
@@ -541,7 +653,7 @@ private final class CineCutPlayerController {
         }
         return
       }
-      let outDir = Self.docsSubdir("cinecut_audio")
+      let outDir = Self.docsSubdir("cinecut_audio", excludeBackup: true)
       let fileName = "AUDIO_\(Int(Date().timeIntervalSince1970))_\(Int.random(in: 100...999)).m4a"
       let outURL = outDir.appendingPathComponent(fileName)
       try? FileManager.default.removeItem(at: outURL)
@@ -704,6 +816,8 @@ private final class CineCutPlayerController {
       bpm = min(max(bpm, 68.0), 172.0)
       let beatInterval = 60.0 / bpm
 
+      let analyzedDuration = min(duration, Double(samples.count) / sampleRate)
+
       var bestPhase = 0.0
       var bestPhaseScore: Float = -1
       let phaseSteps = 12
@@ -711,7 +825,7 @@ private final class CineCutPlayerController {
         let offset = (Double(p) / Double(phaseSteps)) * beatInterval
         var score: Float = 0
         var t = offset
-        while t < duration {
+        while t < analyzedDuration {
           let idx = min(frameCount - 1, max(0, Int(round(t * envRate))))
           score += onset[idx] + energy[idx] * 0.25
           t += beatInterval
@@ -725,14 +839,19 @@ private final class CineCutPlayerController {
       var beats = [Double]()
       var t = bestPhase
       while t < duration - 0.05 {
-        let centerIdx = min(frameCount - 1, max(0, Int(round(t * envRate))))
-        var peakIdx = centerIdx
-        let lo = max(0, centerIdx - 1)
-        let hi = min(frameCount - 1, centerIdx + 1)
-        for j in lo...hi {
-          if onset[j] > onset[peakIdx] { peakIdx = j }
+        if t < analyzedDuration {
+          let centerIdx = min(frameCount - 1, max(0, Int(round(t * envRate))))
+          var peakIdx = centerIdx
+          let lo = max(0, centerIdx - 1)
+          let hi = min(frameCount - 1, centerIdx + 1)
+          for j in lo...hi {
+            if onset[j] > onset[peakIdx] { peakIdx = j }
+          }
+          beats.append((Double(peakIdx) / envRate * 100.0).rounded() / 100.0)
+        } else {
+          // Extrapolate beat grid cleanly past 240s so beats never pile up at the buffer edge
+          beats.append((t * 100.0).rounded() / 100.0)
         }
-        beats.append((Double(peakIdx) / envRate * 100.0).rounded() / 100.0)
         t += beatInterval
       }
 
@@ -852,7 +971,7 @@ private final class CineCutPlayerController {
       }
 
       let outURL = FileManager.default.temporaryDirectory
-        .appendingPathComponent("cinecut_ai_audio_\(Int(Date().timeIntervalSince1970)).m4a")
+        .appendingPathComponent("cinecut_ai_audio_\(UUID().uuidString).m4a")
       try? FileManager.default.removeItem(at: outURL)
 
       guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
@@ -921,14 +1040,14 @@ private final class CineCutPlayerController {
           reader.add(out)
           reader.timeRange = CMTimeRange(
             start: .zero,
-            duration: CMTime(seconds: min(duration, 4.0), preferredTimescale: 600)
+            duration: CMTime(seconds: min(duration, 15.0), preferredTimescale: 600)
           )
           reader.startReading()
           var sqSum: Double = 0
           var totalN: Int = 0
-          while reader.status == .reading && totalN < 64_000 {
-            guard let sb = out.copyNextSampleBuffer(),
-                  let block = CMSampleBufferGetDataBuffer(sb) else { break }
+          while reader.status == .reading && totalN < 240_000 {
+            guard let sb = out.copyNextSampleBuffer() else { break }
+            guard let block = CMSampleBufferGetDataBuffer(sb) else { continue }
             var len = 0
             var ptr: UnsafeMutablePointer<Int8>?
             if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &len, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
@@ -962,8 +1081,8 @@ private final class CineCutPlayerController {
       var filmstripPaths = [String]()
       var thumbPath = ""
 
-      let thumbDir = Self.docsSubdir("cinecut_thumbs")
-      let hash = abs(videoPath.hashValue)
+      let thumbDir = Self.cachesSubdir("cinecut_thumbs")
+      let hash = Self.stableHashHex(videoPath)
 
       for (idx, frac) in stripFracs.enumerated() {
         let ts = CMTime(seconds: min(max(0.0, duration * frac), max(0.0, duration - 0.05)), preferredTimescale: 600)
@@ -1152,6 +1271,9 @@ private final class CineCutPlayerController {
   // MARK: - Unified Premiere Pro × DaVinci Resolve GPU Composition Builder
 
   private struct SegmentMeta {
+    let path: String
+    let srcStart: Double
+    let srcEnd: Double
     let timelineStart: Double
     let timelineEnd: Double
     let orientation: CGImagePropertyOrientation
@@ -1186,8 +1308,16 @@ private final class CineCutPlayerController {
     let fps: Int
   }
 
+  /// Full 8-orientation mapping including mirrored front-camera / reflected transforms.
   private static func cgOrientation(from transform: CGAffineTransform) -> CGImagePropertyOrientation {
+    let det = transform.a * transform.d - transform.b * transform.c
     let angle = atan2(transform.b, transform.a)
+    if det < 0 {
+      if abs(angle - .pi / 2.0) < 0.35 { return .rightMirrored }
+      if abs(angle + .pi / 2.0) < 0.35 { return .leftMirrored }
+      if abs(angle) > 2.5 { return .upMirrored }
+      return .downMirrored
+    }
     if abs(angle - .pi / 2.0) < 0.35 { return .right }
     if abs(angle + .pi / 2.0) < 0.35 { return .left }
     if abs(angle) > 2.5 { return .down }
@@ -1281,106 +1411,226 @@ private final class CineCutPlayerController {
     let cleanSub = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
     guard style != "none", (!cleanTitle.isEmpty || !cleanSub.isEmpty) else { return nil }
 
-    let format = UIGraphicsImageRendererFormat()
-    format.scale = 1.0
-    format.opaque = false
-    let renderer = UIGraphicsImageRenderer(size: size, format: format)
-    let uiImage = renderer.image { ctx in
-      let rect = CGRect(origin: .zero, size: size)
-      ctx.cgContext.clear(rect)
+    let drawOnMain: () -> UIImage = {
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = 1.0
+      format.opaque = false
+      let renderer = UIGraphicsImageRenderer(size: size, format: format)
+      return renderer.image { ctx in
+        let rect = CGRect(origin: .zero, size: size)
+        ctx.cgContext.clear(rect)
 
-      let shortSide = min(size.width, size.height)
-      let isLowerThird = (style == "lower_third")
-      let titleSize = max(22.0, shortSide * (isLowerThird ? 0.044 : (style == "a24" ? 0.068 : 0.056)))
-      let subSize = max(12.0, shortSide * (isLowerThird ? 0.020 : 0.022))
+        let shortSide = min(size.width, size.height)
+        let isLowerThird = (style == "lower_third")
+        let titleSize = max(22.0, shortSide * (isLowerThird ? 0.044 : (style == "a24" ? 0.068 : 0.056)))
+        let subSize = max(12.0, shortSide * (isLowerThird ? 0.020 : 0.022))
 
-      let titleFont: UIFont
-      let subFont: UIFont
-      let titleColor: UIColor
-      let subColor: UIColor
-      let kern: CGFloat
+        let titleFont: UIFont
+        let subFont: UIFont
+        let titleColor: UIColor
+        let subColor: UIColor
+        let kern: CGFloat
 
-      switch style {
-      case "a24":
-        titleFont = UIFont(name: "Georgia-Bold", size: titleSize)
-          ?? UIFont.systemFont(ofSize: titleSize, weight: .bold)
-        subFont = UIFont.monospacedSystemFont(ofSize: subSize, weight: .medium)
-        titleColor = UIColor(white: 0.98, alpha: 0.96)
-        subColor = UIColor(red: 0.90, green: 0.66, blue: 0.23, alpha: 0.94)
-        kern = titleSize * 0.14
-      case "neon":
-        titleFont = UIFont.systemFont(ofSize: titleSize, weight: .heavy)
-        subFont = UIFont.monospacedSystemFont(ofSize: subSize, weight: .semibold)
-        titleColor = UIColor(red: 0.96, green: 0.80, blue: 0.34, alpha: 0.98)
-        subColor = UIColor(red: 0.56, green: 0.92, blue: 0.94, alpha: 0.92)
-        kern = titleSize * 0.08
-      case "slate", "lower_third":
-        titleFont = UIFont.systemFont(ofSize: titleSize, weight: .bold)
-        subFont = UIFont.monospacedSystemFont(ofSize: subSize, weight: .medium)
-        titleColor = UIColor(white: 0.98, alpha: 0.96)
-        subColor = UIColor(red: 0.90, green: 0.66, blue: 0.23, alpha: 0.92)
-        kern = titleSize * 0.08
-      default:
-        titleFont = UIFont.systemFont(ofSize: titleSize * 0.9, weight: .light)
-        subFont = UIFont.monospacedSystemFont(ofSize: subSize, weight: .medium)
-        titleColor = UIColor(white: 0.98, alpha: 0.96)
-        subColor = UIColor(white: 0.84, alpha: 0.86)
-        kern = titleSize * 0.18
-      }
-
-      let para = NSMutableParagraphStyle()
-      para.alignment = isLowerThird ? .left : .center
-      para.lineBreakMode = .byWordWrapping
-
-      let shadow = NSShadow()
-      shadow.shadowColor = UIColor.black.withAlphaComponent(0.75)
-      shadow.shadowBlurRadius = 14
-      shadow.shadowOffset = CGSize(width: 0, height: 3)
-
-      if isLowerThird {
-        let x = size.width * 0.08
-        let y = size.height * 0.78
-        // Amber vertical accent bar (Premiere Pro Lower Third signature)
-        UIColor(red: 0.90, green: 0.66, blue: 0.23, alpha: 0.95).setFill()
-        UIBezierPath(roundedRect: CGRect(x: x, y: y, width: max(5, shortSide * 0.008), height: titleSize * 1.95), cornerRadius: 3).fill()
-        let textX = x + max(16, shortSide * 0.025)
-        let boxW = size.width - textX - size.width * 0.08
-        if !cleanTitle.isEmpty {
-          NSAttributedString(string: cleanTitle.uppercased(), attributes: [
-            .font: titleFont, .foregroundColor: titleColor, .paragraphStyle: para, .kern: kern, .shadow: shadow,
-          ]).draw(in: CGRect(x: textX, y: y, width: boxW, height: titleSize * 1.35))
+        switch style {
+        case "a24":
+          titleFont = UIFont(name: "Georgia-Bold", size: titleSize)
+            ?? UIFont.systemFont(ofSize: titleSize, weight: .bold)
+          subFont = UIFont.monospacedSystemFont(ofSize: subSize, weight: .medium)
+          titleColor = UIColor(white: 0.98, alpha: 0.96)
+          subColor = UIColor(red: 0.90, green: 0.66, blue: 0.23, alpha: 0.94)
+          kern = titleSize * 0.14
+        case "neon":
+          titleFont = UIFont.systemFont(ofSize: titleSize, weight: .heavy)
+          subFont = UIFont.monospacedSystemFont(ofSize: subSize, weight: .semibold)
+          titleColor = UIColor(red: 0.96, green: 0.80, blue: 0.34, alpha: 0.98)
+          subColor = UIColor(red: 0.56, green: 0.92, blue: 0.94, alpha: 0.92)
+          kern = titleSize * 0.08
+        case "slate", "lower_third":
+          titleFont = UIFont.systemFont(ofSize: titleSize, weight: .bold)
+          subFont = UIFont.monospacedSystemFont(ofSize: subSize, weight: .medium)
+          titleColor = UIColor(white: 0.98, alpha: 0.96)
+          subColor = UIColor(red: 0.90, green: 0.66, blue: 0.23, alpha: 0.92)
+          kern = titleSize * 0.08
+        default:
+          titleFont = UIFont.systemFont(ofSize: titleSize * 0.9, weight: .light)
+          subFont = UIFont.monospacedSystemFont(ofSize: subSize, weight: .medium)
+          titleColor = UIColor(white: 0.98, alpha: 0.96)
+          subColor = UIColor(white: 0.84, alpha: 0.86)
+          kern = titleSize * 0.18
         }
+
+        let para = NSMutableParagraphStyle()
+        para.alignment = isLowerThird ? .left : .center
+        para.lineBreakMode = .byWordWrapping
+
+        let shadow = NSShadow()
+        shadow.shadowColor = UIColor.black.withAlphaComponent(0.75)
+        shadow.shadowBlurRadius = 14
+        shadow.shadowOffset = CGSize(width: 0, height: 3)
+
+        if isLowerThird {
+          let x = size.width * 0.08
+          let y = size.height * 0.78
+          let textX = x + max(16, shortSide * 0.025)
+          let boxW = size.width - textX - size.width * 0.08
+          var titleBottom = y
+          if !cleanTitle.isEmpty {
+            let attr = NSAttributedString(string: cleanTitle.uppercased(), attributes: [
+              .font: titleFont, .foregroundColor: titleColor, .paragraphStyle: para, .kern: kern, .shadow: shadow,
+            ])
+            let h = attr.boundingRect(
+              with: CGSize(width: boxW, height: size.height * 0.16),
+              options: [.usesLineFragmentOrigin, .usesFontLeading],
+              context: nil
+            ).height
+            attr.draw(in: CGRect(x: textX, y: y, width: boxW, height: h + 4))
+            titleBottom = y + h + 4
+          }
+          var totalBlockH = max(titleSize * 1.4, titleBottom - y)
+          if !cleanSub.isEmpty {
+            let subY = cleanTitle.isEmpty ? y : (titleBottom + subSize * 0.25)
+            NSAttributedString(string: cleanSub.uppercased(), attributes: [
+              .font: subFont, .foregroundColor: subColor, .paragraphStyle: para, .kern: subSize * 0.16, .shadow: shadow,
+            ]).draw(in: CGRect(x: textX, y: subY, width: boxW, height: subSize * 1.8))
+            totalBlockH = (subY + subSize * 1.4) - y
+          }
+          UIColor(red: 0.90, green: 0.66, blue: 0.23, alpha: 0.95).setFill()
+          UIBezierPath(roundedRect: CGRect(x: x, y: y, width: max(5, shortSide * 0.008), height: totalBlockH), cornerRadius: 3).fill()
+          return
+        }
+
+        let marginX = size.width * 0.10
+        let boxW = size.width - marginX * 2.0
+        let centerY = size.height * 0.46
+        var subTop = centerY
+
+        if !cleanTitle.isEmpty {
+          let attr = NSAttributedString(string: cleanTitle.uppercased(), attributes: [
+            .font: titleFont, .foregroundColor: titleColor, .paragraphStyle: para, .kern: kern, .shadow: shadow,
+          ])
+          let h = attr.boundingRect(
+            with: CGSize(width: boxW, height: size.height * 0.34),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            context: nil
+          ).height
+          let drawTop = centerY - h * 0.5
+          attr.draw(in: CGRect(x: marginX, y: drawTop, width: boxW, height: h + 8))
+          subTop = drawTop + h + titleSize * 0.28
+        }
+
         if !cleanSub.isEmpty {
           NSAttributedString(string: cleanSub.uppercased(), attributes: [
-            .font: subFont, .foregroundColor: subColor, .paragraphStyle: para, .kern: subSize * 0.16, .shadow: shadow,
-          ]).draw(in: CGRect(x: textX, y: y + titleSize * 1.25, width: boxW, height: subSize * 1.8))
+            .font: subFont, .foregroundColor: subColor, .paragraphStyle: para, .kern: subSize * 0.22, .shadow: shadow,
+          ]).draw(in: CGRect(x: marginX, y: subTop, width: boxW, height: subSize * 2.5))
         }
-        return
-      }
-
-      let marginX = size.width * 0.10
-      let boxW = size.width - marginX * 2.0
-      let centerY = size.height * 0.46
-
-      if !cleanTitle.isEmpty {
-        let attr = NSAttributedString(string: cleanTitle.uppercased(), attributes: [
-          .font: titleFont, .foregroundColor: titleColor, .paragraphStyle: para, .kern: kern, .shadow: shadow,
-        ])
-        let h = attr.boundingRect(
-          with: CGSize(width: boxW, height: size.height * 0.3),
-          options: [.usesLineFragmentOrigin, .usesFontLeading],
-          context: nil
-        ).height
-        attr.draw(in: CGRect(x: marginX, y: centerY - h * 0.5, width: boxW, height: h + 8))
-      }
-
-      if !cleanSub.isEmpty {
-        NSAttributedString(string: cleanSub.uppercased(), attributes: [
-          .font: subFont, .foregroundColor: subColor, .paragraphStyle: para, .kern: subSize * 0.22, .shadow: shadow,
-        ]).draw(in: CGRect(x: marginX, y: centerY + titleSize * 0.72, width: boxW, height: subSize * 2.5))
       }
     }
+
+    let uiImage: UIImage
+    if Thread.isMainThread {
+      uiImage = drawOnMain()
+    } else {
+      uiImage = DispatchQueue.main.sync(execute: drawOnMain)
+    }
     return CIImage(image: uiImage)
+  }
+
+  /// Shared GPU frame processor used for both live frames and cross-dissolve boundary frames.
+  private static func processClipFrame(
+    _ rawImage: CIImage,
+    seg: SegmentMeta,
+    applyOrientation: Bool,
+    extraZoom: CGFloat,
+    renderSize: CGSize,
+    targetRect: CGRect,
+    cinemaContrast: Double,
+    globalLut: String
+  ) -> CIImage {
+    var img = applyOrientation ? rawImage.oriented(seg.orientation) : rawImage
+    if img.extent.origin != .zero {
+      img = img.transformed(by: CGAffineTransform(translationX: -img.extent.origin.x, y: -img.extent.origin.y))
+    }
+
+    let srcW = max(1.0, img.extent.width)
+    let srcH = max(1.0, img.extent.height)
+    let baseScale = max(renderSize.width / srcW, renderSize.height / srcH) * extraZoom
+
+    var tx = CGAffineTransform(translationX: -srcW * 0.5, y: -srcH * 0.5)
+    if seg.flipH {
+      tx = tx.concatenating(CGAffineTransform(scaleX: -1.0, y: 1.0))
+    }
+    if abs(seg.rotationDeg) > 0.1 {
+      tx = tx.concatenating(CGAffineTransform(rotationAngle: CGFloat(-seg.rotationDeg * Double.pi / 180.0)))
+    }
+    tx = tx.concatenating(CGAffineTransform(scaleX: baseScale, y: baseScale))
+    tx = tx.concatenating(CGAffineTransform(translationX: renderSize.width * 0.5, y: renderSize.height * 0.5))
+    img = img.transformed(by: tx).cropped(to: targetRect)
+
+    // DaVinci Resolve Primary Color Grading (per-clip!)
+    if abs(seg.exposure) > 0.01 {
+      img = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: seg.exposure]).cropped(to: targetRect)
+    }
+    if abs(seg.temperature) > 0.01 || abs(seg.tint) > 0.01 {
+      let targetK = 6500.0 - seg.temperature * 2200.0
+      let targetTint = seg.tint * 65.0
+      img = img.applyingFilter("CITemperatureAndTint", parameters: [
+        "inputNeutral": CIVector(x: 6500, y: 0),
+        "inputTargetNeutral": CIVector(x: CGFloat(targetK), y: CGFloat(targetTint)),
+      ]).cropped(to: targetRect)
+    }
+    // Highlights Recovery (<0) + Shadows via CIHighlightShadowAdjust
+    if seg.highlights < -0.01 || abs(seg.shadows) > 0.01 {
+      let hlAmt = seg.highlights < -0.01 ? max(0.0, 1.0 + seg.highlights * 0.65) : 1.0
+      img = img.applyingFilter("CIHighlightShadowAdjust", parameters: [
+        "inputHighlightAmount": hlAmt,
+        "inputShadowAmount": seg.shadows * 0.65,
+      ]).cropped(to: targetRect)
+    }
+    // Positive Highlights Boost (>0) via CIToneCurve (since CIHighlightShadowAdjust clamps >1.0)
+    if seg.highlights > 0.01 {
+      let liftHi = min(0.96, 0.75 + seg.highlights * 0.16)
+      img = img.applyingFilter("CIToneCurve", parameters: [
+        "inputPoint0": CIVector(x: 0.0, y: 0.0),
+        "inputPoint1": CIVector(x: 0.25, y: 0.25),
+        "inputPoint2": CIVector(x: 0.50, y: 0.50),
+        "inputPoint3": CIVector(x: 0.75, y: CGFloat(liftHi)),
+        "inputPoint4": CIVector(x: 1.0, y: 1.0),
+      ]).cropped(to: targetRect)
+    }
+    // DaVinci Lift / Gain + Gamma + Contrast / Saturation
+    if abs(seg.lift) > 0.005 || abs(seg.gain) > 0.005 {
+      let g = CGFloat(1.0 + seg.gain)
+      let l = CGFloat(seg.lift)
+      img = img.applyingFilter("CIColorMatrix", parameters: [
+        "inputRVector": CIVector(x: g, y: 0, z: 0, w: 0),
+        "inputGVector": CIVector(x: 0, y: g, z: 0, w: 0),
+        "inputBVector": CIVector(x: 0, y: 0, z: g, w: 0),
+        "inputBiasVector": CIVector(x: l, y: l, z: l, w: 0),
+      ]).cropped(to: targetRect)
+    }
+    if abs(seg.gamma) > 0.01 {
+      let power = max(0.45, min(2.2, 1.0 - seg.gamma * 0.75))
+      img = img.applyingFilter("CIGammaAdjust", parameters: ["inputPower": power]).cropped(to: targetRect)
+    }
+    let totalContrast = 1.0 + seg.contrast * 0.55 + cinemaContrast * 0.14
+    let totalSat = max(0.0, 1.0 + seg.saturation + cinemaContrast * 0.04)
+    if abs(totalContrast - 1.0) > 0.01 || abs(totalSat - 1.0) > 0.01 {
+      img = img.applyingFilter("CIColorControls", parameters: [
+        kCIInputContrastKey: totalContrast,
+        kCIInputSaturationKey: totalSat,
+      ]).cropped(to: targetRect)
+    }
+    if seg.sharpen > 0.02 {
+      img = img.applyingFilter("CISharpenLuminance", parameters: [
+        kCIInputSharpnessKey: seg.sharpen * 0.75,
+      ]).cropped(to: targetRect)
+    }
+
+    let activeLut = (seg.lutPreset != "none") ? seg.lutPreset : globalLut
+    if activeLut != "none" {
+      img = Self.applyDaVinciLook(activeLut, to: img).cropped(to: targetRect)
+    }
+    return img
   }
 
   private static func buildComposition(args: [String: Any], isPreview: Bool) -> BuiltComposition? {
@@ -1391,6 +1641,7 @@ private final class CineCutPlayerController {
     let fps = max(24, min(60, (args["fps"] as? NSNumber)?.intValue ?? 24))
     let colorProfile = (args["colorProfile"] as? String) ?? "srgb"
     let letterbox = (args["letterbox"] as? Bool) ?? false
+    let masterFade = (args["masterFade"] as? Bool) ?? false
     let filmGrain = min(max((args["filmGrain"] as? NSNumber)?.doubleValue ?? 0.0, 0.0), 1.0)
     let vignette = min(max((args["vignette"] as? NSNumber)?.doubleValue ?? 0.0, 0.0), 1.0)
     let cinemaContrast = min(max((args["cinemaContrast"] as? NSNumber)?.doubleValue ?? 0.0, 0.0), 1.0)
@@ -1452,18 +1703,23 @@ private final class CineCutPlayerController {
       guard let path = clip["path"] as? String else { continue }
       let asset = AVURLAsset(url: URL(fileURLWithPath: path))
       guard let srcVideo = asset.tracks(withMediaType: .video).first else { continue }
-      let assetDur = CMTimeGetSeconds(asset.duration)
-      guard assetDur > 0.1 else { continue }
+      let containerDur = CMTimeGetSeconds(asset.duration)
+      let trackVideoDur = CMTimeGetSeconds(srcVideo.timeRange.duration)
+      let assetDur = (trackVideoDur.isFinite && trackVideoDur > 0.1)
+        ? min(containerDur, trackVideoDur)
+        : containerDur
+      guard assetDur.isFinite && assetDur > 0.1 else { continue }
 
       let srcStart = min(max(0.0, (clip["sourceStart"] as? NSNumber)?.doubleValue ?? 0.0), max(0.0, assetDur - 0.15))
       let requestedEnd = (clip["sourceEnd"] as? NSNumber)?.doubleValue ?? assetDur
       let srcEnd = min(assetDur, max(srcStart + 0.15, requestedEnd))
-      let srcDur = srcEnd - srcStart
+      let srcDur = max(0.10, srcEnd - srcStart)
       let speed = min(max((clip["speed"] as? NSNumber)?.doubleValue ?? 1.0, 0.25), 4.0)
       let clipMuted = (clip["muted"] as? Bool) ?? false
+      // AVFoundation AVMutableAudioMixInputParameters strictly requires volume in 0.0...1.0
       let vol: Float = (clipAudioMuted || clipMuted)
         ? 0.0
-        : Float(min(max((clip["volume"] as? NSNumber)?.doubleValue ?? 0.65, 0.0), 2.0))
+        : Float(min(max((clip["volume"] as? NSNumber)?.doubleValue ?? 0.65, 0.0), 1.0))
       let transition = (clip["transition"] as? String) ?? "hard_cut"
       let transDur = min(max((clip["transitionDuration"] as? NSNumber)?.doubleValue ?? 0.25, 0.10), 0.85)
       let hasDialogue = (clip["hasDialogue"] as? Bool) ?? false
@@ -1476,6 +1732,7 @@ private final class CineCutPlayerController {
       let segStartSec = CMTimeGetSeconds(cursor)
       let scaledDurSec = max(0.15, srcDur / speed)
       let scaledDur = CMTime(seconds: scaledDurSec, preferredTimescale: 600)
+      let segEndTime = CMTimeAdd(cursor, scaledDur)
 
       do {
         try compVideo.insertTimeRange(srcRange, of: srcVideo, at: cursor)
@@ -1484,30 +1741,58 @@ private final class CineCutPlayerController {
         }
         if vol > 0.005,
            let dstAudio = compClipAudio,
-           let srcAudio = asset.tracks(withMediaType: .audio).first,
-           (try? dstAudio.insertTimeRange(srcRange, of: srcAudio, at: cursor)) != nil {
-          clipAudioInserted = true
-          if abs(speed - 1.0) > 0.02 {
-            dstAudio.scaleTimeRange(CMTimeRange(start: cursor, duration: srcRange.duration), toDuration: scaledDur)
+           let srcAudio = asset.tracks(withMediaType: .audio).first {
+          let audioTrackEnd = CMTimeGetSeconds(CMTimeRangeGetEnd(srcAudio.timeRange))
+          let clampedAudioEnd = (audioTrackEnd.isFinite && audioTrackEnd > srcStart + 0.05)
+            ? min(srcEnd, audioTrackEnd)
+            : srcEnd
+          let audioSrcDur = max(0.05, clampedAudioEnd - srcStart)
+          let audioSrcRange = CMTimeRange(
+            start: CMTime(seconds: srcStart, preferredTimescale: 600),
+            duration: CMTime(seconds: audioSrcDur, preferredTimescale: 600)
+          )
+          let audioScaledDur = CMTime(seconds: max(0.05, audioSrcDur / speed), preferredTimescale: 600)
+          if (try? dstAudio.insertTimeRange(audioSrcRange, of: srcAudio, at: cursor)) != nil {
+            clipAudioInserted = true
+            if abs(speed - 1.0) > 0.02 {
+              dstAudio.scaleTimeRange(CMTimeRange(start: cursor, duration: audioSrcRange.duration), toDuration: audioScaledDur)
+            }
+            // Strict non-overlapping CMTime ramps anchored inside [cursor .. segEndTime - 1 tick]
+            let effAudioDur = min(scaledDurSec, CMTimeGetSeconds(audioScaledDur))
+            if effAudioDur >= 0.22 {
+              let fadeSec = min(0.14, effAudioDur * 0.20)
+              let fadeCM = CMTime(seconds: fadeSec, preferredTimescale: 600)
+              let safeTailEnd = CMTimeSubtract(
+                CMTimeAdd(cursor, CMTime(seconds: effAudioDur, preferredTimescale: 600)),
+                CMTime(value: 1, timescale: 600)
+              )
+              let tailStart = CMTimeSubtract(safeTailEnd, fadeCM)
+              let fadeInEnd = CMTimeAdd(cursor, fadeCM)
+              if CMTimeCompare(tailStart, fadeInEnd) > 0 && CMTimeCompare(safeTailEnd, segEndTime) <= 0 {
+                clipAudioParams?.setVolumeRamp(
+                  fromStartVolume: 0.0,
+                  toEndVolume: vol,
+                  timeRange: CMTimeRange(start: cursor, duration: fadeCM)
+                )
+                clipAudioParams?.setVolumeRamp(
+                  fromStartVolume: vol,
+                  toEndVolume: 0.0,
+                  timeRange: CMTimeRange(start: tailStart, duration: CMTimeSubtract(safeTailEnd, tailStart))
+                )
+              } else {
+                clipAudioParams?.setVolume(vol, at: cursor)
+              }
+            } else {
+              clipAudioParams?.setVolume(vol, at: cursor)
+            }
           }
-          let fade = min(0.16, scaledDurSec * 0.22)
-          clipAudioParams?.setVolumeRamp(
-            fromStartVolume: 0.0,
-            toEndVolume: vol,
-            timeRange: CMTimeRange(start: cursor, duration: CMTime(seconds: fade, preferredTimescale: 600))
-          )
-          let tailOffset = max(fade + 0.02, scaledDurSec - fade)
-          let tailStart = CMTimeAdd(cursor, CMTime(seconds: tailOffset, preferredTimescale: 600))
-          let tailDur = max(0.02, scaledDurSec - tailOffset)
-          clipAudioParams?.setVolumeRamp(
-            fromStartVolume: vol,
-            toEndVolume: 0.0,
-            timeRange: CMTimeRange(start: tailStart, duration: CMTime(seconds: tailDur, preferredTimescale: 600))
-          )
         }
 
-        let segEndSec = segStartSec + scaledDurSec
+        let segEndSec = CMTimeGetSeconds(segEndTime)
         segments.append(SegmentMeta(
+          path: path,
+          srcStart: srcStart,
+          srcEnd: srcEnd,
           timelineStart: segStartSec,
           timelineEnd: segEndSec,
           orientation: Self.cgOrientation(from: srcVideo.preferredTransform),
@@ -1533,7 +1818,7 @@ private final class CineCutPlayerController {
         if hasDialogue && vol > 0.08 {
           dialogueRanges.append((start: segStartSec, end: segEndSec))
         }
-        cursor = CMTimeAdd(cursor, scaledDur)
+        cursor = segEndTime
       } catch {
         continue
       }
@@ -1563,47 +1848,54 @@ private final class CineCutPlayerController {
         )
         if (try? compMusic.insertTimeRange(mRange, of: srcMusic, at: .zero)) != nil {
           let mParams = AVMutableAudioMixInputParameters(track: compMusic)
-          let fadeIn = min(0.65, useDur * 0.2)
-          let fadeOut = min(1.8, useDur * 0.28)
-          let fadeOutStart = max(fadeIn + 0.1, useDur - fadeOut)
+          if useDur < 0.35 {
+            mParams.setVolume(musicVolume, at: .zero)
+          } else {
+            let fadeIn = min(0.65, useDur * 0.20)
+            let fadeOut = min(1.8, useDur * 0.28)
+            let fadeOutStart = max(fadeIn + 0.08, useDur - fadeOut)
+            let fadeOutDur = max(0.05, useDur - fadeOutStart)
 
-          mParams.setVolume(musicVolume, at: .zero)
-          mParams.setVolumeRamp(
-            fromStartVolume: 0.0,
-            toEndVolume: musicVolume,
-            timeRange: CMTimeRange(start: .zero, duration: CMTime(seconds: fadeIn, preferredTimescale: 600))
-          )
-          if autoDucking && !dialogueRanges.isEmpty {
-            var merged = [(start: Double, end: Double)]()
-            for r in dialogueRanges.sorted(by: { $0.start < $1.start }) {
-              if let last = merged.last, r.start <= last.end + 0.50 {
-                merged[merged.count - 1].end = max(last.end, r.end)
-              } else {
-                merged.append(r)
+            mParams.setVolumeRamp(
+              fromStartVolume: 0.0,
+              toEndVolume: musicVolume,
+              timeRange: CMTimeRange(start: .zero, duration: CMTime(seconds: fadeIn, preferredTimescale: 600))
+            )
+            if autoDucking && !dialogueRanges.isEmpty {
+              var merged = [(start: Double, end: Double)]()
+              for r in dialogueRanges.sorted(by: { $0.start < $1.start }) {
+                if let last = merged.last, r.start <= last.end + 0.50 {
+                  merged[merged.count - 1].end = max(last.end, r.end)
+                } else {
+                  merged.append(r)
+                }
+              }
+              let ducked = musicVolume * 0.30
+              for d in merged {
+                let dStart = max(fadeIn + 0.06, d.start)
+                let dEnd = min(fadeOutStart - 0.06, d.end)
+                guard dEnd > dStart + 0.65 else { continue }
+                mParams.setVolumeRamp(
+                  fromStartVolume: musicVolume,
+                  toEndVolume: ducked,
+                  timeRange: CMTimeRange(start: CMTime(seconds: dStart, preferredTimescale: 600), duration: CMTime(seconds: 0.25, preferredTimescale: 600))
+                )
+                mParams.setVolumeRamp(
+                  fromStartVolume: ducked,
+                  toEndVolume: musicVolume,
+                  timeRange: CMTimeRange(start: CMTime(seconds: dEnd - 0.30, preferredTimescale: 600), duration: CMTime(seconds: 0.30, preferredTimescale: 600))
+                )
               }
             }
-            let ducked = musicVolume * 0.30
-            for d in merged {
-              let dStart = max(fadeIn + 0.05, d.start)
-              let dEnd = min(fadeOutStart - 0.05, d.end)
-              guard dEnd > dStart + 0.65 else { continue }
-              mParams.setVolumeRamp(
-                fromStartVolume: musicVolume,
-                toEndVolume: ducked,
-                timeRange: CMTimeRange(start: CMTime(seconds: dStart, preferredTimescale: 600), duration: CMTime(seconds: 0.25, preferredTimescale: 600))
+            mParams.setVolumeRamp(
+              fromStartVolume: musicVolume,
+              toEndVolume: 0.0,
+              timeRange: CMTimeRange(
+                start: CMTime(seconds: fadeOutStart, preferredTimescale: 600),
+                duration: CMTime(seconds: fadeOutDur, preferredTimescale: 600)
               )
-              mParams.setVolumeRamp(
-                fromStartVolume: ducked,
-                toEndVolume: musicVolume,
-                timeRange: CMTimeRange(start: CMTime(seconds: dEnd - 0.30, preferredTimescale: 600), duration: CMTime(seconds: 0.30, preferredTimescale: 600))
-              )
-            }
+            )
           }
-          mParams.setVolumeRamp(
-            fromStartVolume: musicVolume,
-            toEndVolume: 0.0,
-            timeRange: CMTimeRange(start: CMTime(seconds: fadeOutStart, preferredTimescale: 600), duration: CMTime(seconds: max(0.05, useDur - fadeOutStart), preferredTimescale: 600))
-          )
           audioMixParams.append(mParams)
         } else {
           composition.removeTrack(compMusic)
@@ -1664,93 +1956,135 @@ private final class CineCutPlayerController {
 
     let titleCI = Self.renderTitleOverlay(size: renderSize, title: titleText, subtitle: titleSubtitle, style: titleStyle)
     let targetRect = CGRect(origin: .zero, size: renderSize)
-    let fallbackSeg = segments[segments.count - 1]
+
+    // Pre-capture & pre-grade boundary frames ONLY for genuine Cross-Dissolve boundaries!
+    var dissolvePrevTail = [Int: CIImage]()
+    var dissolveNextHead = [Int: CIImage]()
+    if segments.count >= 2 {
+      let maxDim = max(renderSize.width, renderSize.height)
+      for idx in 1..<segments.count {
+        let curSeg = segments[idx]
+        guard curSeg.transition == "dissolve" else { continue }
+        let prevSeg = segments[idx - 1]
+        // Outgoing tail frame of clip (idx - 1)
+        let prevAsset = AVURLAsset(url: URL(fileURLWithPath: prevSeg.path))
+        let prevGen = AVAssetImageGenerator(asset: prevAsset)
+        prevGen.appliesPreferredTrackTransform = true
+        prevGen.maximumSize = CGSize(width: maxDim, height: maxDim)
+        prevGen.requestedTimeToleranceBefore = CMTime(seconds: 0.08, preferredTimescale: 600)
+        prevGen.requestedTimeToleranceAfter = CMTime(seconds: 0.08, preferredTimescale: 600)
+        let tailTime = CMTime(seconds: max(0.0, prevSeg.srcEnd - 0.04), preferredTimescale: 600)
+        if let cg = try? prevGen.copyCGImage(at: tailTime, actualTime: nil) {
+          dissolvePrevTail[idx] = Self.processClipFrame(
+            CIImage(cgImage: cg),
+            seg: prevSeg,
+            applyOrientation: false,
+            extraZoom: CGFloat(prevSeg.scale),
+            renderSize: renderSize,
+            targetRect: targetRect,
+            cinemaContrast: cinemaContrast,
+            globalLut: globalLut
+          )
+        }
+        // Incoming head frame of clip (idx)
+        let nextAsset = AVURLAsset(url: URL(fileURLWithPath: curSeg.path))
+        let nextGen = AVAssetImageGenerator(asset: nextAsset)
+        nextGen.appliesPreferredTrackTransform = true
+        nextGen.maximumSize = CGSize(width: maxDim, height: maxDim)
+        nextGen.requestedTimeToleranceBefore = CMTime(seconds: 0.08, preferredTimescale: 600)
+        nextGen.requestedTimeToleranceAfter = CMTime(seconds: 0.08, preferredTimescale: 600)
+        let headTime = CMTime(seconds: max(0.0, curSeg.srcStart), preferredTimescale: 600)
+        if let cg = try? nextGen.copyCGImage(at: headTime, actualTime: nil) {
+          dissolveNextHead[idx - 1] = Self.processClipFrame(
+            CIImage(cgImage: cg),
+            seg: curSeg,
+            applyOrientation: false,
+            extraZoom: CGFloat(curSeg.scale),
+            renderSize: renderSize,
+            targetRect: targetRect,
+            cinemaContrast: cinemaContrast,
+            globalLut: globalLut
+          )
+        }
+      }
+    }
 
     let videoComp = AVMutableVideoComposition(asset: composition) { request in
       let tSec = CMTimeGetSeconds(request.compositionTime)
-      let seg = segments.first(where: { tSec >= $0.timelineStart && tSec < $0.timelineEnd }) ?? fallbackSeg
-      let localIn = tSec - seg.timelineStart
-      let localOut = seg.timelineEnd - tSec
+      let segIdx = segments.firstIndex(where: { tSec >= $0.timelineStart && tSec < $0.timelineEnd })
+        ?? (segments.count - 1)
+      let seg = segments[segIdx]
+      let nextSeg: SegmentMeta? = (segIdx + 1 < segments.count) ? segments[segIdx + 1] : nil
+      let localIn = max(0.0, tSec - seg.timelineStart)
+      let localOut = max(0.0, seg.timelineEnd - tSec)
 
-      var img = request.sourceImage.oriented(seg.orientation)
-      if img.extent.origin != .zero {
-        img = img.transformed(by: CGAffineTransform(translationX: -img.extent.origin.x, y: -img.extent.origin.y))
-      }
-
-      // Aspect-Fill + Premiere Pro Scale/Zoom, Rotation, FlipH, & Zoom-In Transition!
-      let srcW = max(1.0, img.extent.width)
-      let srcH = max(1.0, img.extent.height)
       var extraZoom = CGFloat(seg.scale)
-      if seg.transition == "zoom_in" && localIn < seg.transitionDuration && seg.timelineStart > 0.05 {
+      if segIdx > 0 && seg.transition == "zoom_in" && localIn < seg.transitionDuration {
         let p = max(0.0, min(1.0, localIn / seg.transitionDuration))
         let ease = 1.0 - pow(1.0 - p, 3.0)
         extraZoom *= CGFloat(1.0 + (1.0 - ease) * 0.24)
       }
-      let baseScale = max(renderSize.width / srcW, renderSize.height / srcH) * extraZoom
 
-      // Transform around center of source image -> place at center of targetRect
-      var tx = CGAffineTransform(translationX: -srcW * 0.5, y: -srcH * 0.5)
-      if seg.flipH {
-        tx = tx.concatenating(CGAffineTransform(scaleX: -1.0, y: 1.0))
-      }
-      if abs(seg.rotationDeg) > 0.1 {
-        tx = tx.concatenating(CGAffineTransform(rotationAngle: CGFloat(-seg.rotationDeg * Double.pi / 180.0)))
-      }
-      tx = tx.concatenating(CGAffineTransform(scaleX: baseScale, y: baseScale))
-      tx = tx.concatenating(CGAffineTransform(translationX: renderSize.width * 0.5, y: renderSize.height * 0.5))
-      img = img.transformed(by: tx).cropped(to: targetRect)
+      var img = Self.processClipFrame(
+        request.sourceImage,
+        seg: seg,
+        applyOrientation: true,
+        extraZoom: extraZoom,
+        renderSize: renderSize,
+        targetRect: targetRect,
+        cinemaContrast: cinemaContrast,
+        globalLut: globalLut
+      )
 
-      // DaVinci Resolve Primary Color Grading (per-clip!)
-      if abs(seg.exposure) > 0.01 {
-        img = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: seg.exposure]).cropped(to: targetRect)
+      // Clip Transitions (correctly scoped to the incoming boundary of seg and outgoing boundary into nextSeg!)
+      // 1. Incoming Genuine Cross-Dissolve (second half: prevTail -> live current clip)
+      if segIdx > 0 && seg.transition == "dissolve" {
+        let halfDur = max(0.05, seg.transitionDuration * 0.5)
+        if localIn < halfDur, let prevImg = dissolvePrevTail[segIdx] {
+          let t = max(0.0, min(1.0, 0.5 + 0.5 * (localIn / halfDur)))
+          img = prevImg.applyingFilter("CIDissolveTransition", parameters: [
+            kCIInputTargetImageKey: img,
+            kCIInputTimeKey: t,
+          ]).cropped(to: targetRect)
+        }
       }
-      if abs(seg.temperature) > 0.01 || abs(seg.tint) > 0.01 {
-        let targetK = 6500.0 - seg.temperature * 2200.0
-        let targetTint = seg.tint * 65.0
-        img = img.applyingFilter("CITemperatureAndTint", parameters: [
-          "inputNeutral": CIVector(x: 6500, y: 0),
-          "inputTargetNeutral": CIVector(x: CGFloat(targetK), y: CGFloat(targetTint)),
-        ]).cropped(to: targetRect)
+      // 2. Outgoing Genuine Cross-Dissolve (first half: live current clip -> nextHead)
+      if let nSeg = nextSeg, nSeg.transition == "dissolve" {
+        let halfDur = max(0.05, nSeg.transitionDuration * 0.5)
+        if localOut < halfDur, let nextImg = dissolveNextHead[segIdx] {
+          let t = max(0.0, min(1.0, 0.5 * (1.0 - localOut / halfDur)))
+          img = img.applyingFilter("CIDissolveTransition", parameters: [
+            kCIInputTargetImageKey: nextImg,
+            kCIInputTimeKey: t,
+          ]).cropped(to: targetRect)
+        }
       }
-      if abs(seg.highlights) > 0.01 || abs(seg.shadows) > 0.01 {
-        img = img.applyingFilter("CIHighlightShadowAdjust", parameters: [
-          "inputHighlightAmount": 1.0 - max(0.0, -seg.highlights * 0.65) + max(0.0, seg.highlights * 0.2),
-          "inputShadowAmount": seg.shadows * 0.65,
-        ]).cropped(to: targetRect)
+      // 3. Dip to Black (incoming fade-in only if seg is dip_black; outgoing fade-out only if nextSeg is dip_black!)
+      var dipMult = 1.0
+      if segIdx > 0 && seg.transition == "dip_black" {
+        let halfDur = max(0.05, seg.transitionDuration * 0.5)
+        if localIn < halfDur {
+          dipMult = min(dipMult, max(0.0, localIn / halfDur))
+        }
       }
-      // DaVinci Lift / Gain + Contrast / Saturation
-      if abs(seg.lift) > 0.005 || abs(seg.gain) > 0.005 {
-        let g = CGFloat(1.0 + seg.gain)
-        let l = CGFloat(seg.lift)
+      if let nSeg = nextSeg, nSeg.transition == "dip_black" {
+        let halfDur = max(0.05, nSeg.transitionDuration * 0.5)
+        if localOut < halfDur {
+          dipMult = min(dipMult, max(0.0, localOut / halfDur))
+        }
+      }
+      if dipMult < 0.999 {
         img = img.applyingFilter("CIColorMatrix", parameters: [
-          "inputRVector": CIVector(x: g, y: 0, z: 0, w: 0),
-          "inputGVector": CIVector(x: 0, y: g, z: 0, w: 0),
-          "inputBVector": CIVector(x: 0, y: 0, z: g, w: 0),
-          "inputBiasVector": CIVector(x: l, y: l, z: l, w: 0),
+          "inputRVector": CIVector(x: CGFloat(dipMult), y: 0, z: 0, w: 0),
+          "inputGVector": CIVector(x: 0, y: CGFloat(dipMult), z: 0, w: 0),
+          "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(dipMult), w: 0),
         ]).cropped(to: targetRect)
       }
-      if abs(seg.gamma) > 0.01 {
-        let power = max(0.45, min(2.2, 1.0 - seg.gamma * 0.75))
-        img = img.applyingFilter("CIGammaAdjust", parameters: ["inputPower": power]).cropped(to: targetRect)
-      }
-      let totalContrast = 1.0 + seg.contrast * 0.55 + cinemaContrast * 0.14
-      let totalSat = max(0.0, 1.0 + seg.saturation + cinemaContrast * 0.04)
-      if abs(totalContrast - 1.0) > 0.01 || abs(totalSat - 1.0) > 0.01 {
-        img = img.applyingFilter("CIColorControls", parameters: [
-          kCIInputContrastKey: totalContrast,
-          kCIInputSaturationKey: totalSat,
-        ]).cropped(to: targetRect)
-      }
-      if seg.sharpen > 0.02 {
-        img = img.applyingFilter("CISharpenLuminance", parameters: [
-          kCIInputSharpnessKey: seg.sharpen * 0.75,
-        ]).cropped(to: targetRect)
-      }
-
-      // Per-clip LUT or Global Cinema LUT Look
-      let activeLut = (seg.lutPreset != "none") ? seg.lutPreset : globalLut
-      if activeLut != "none" {
-        img = Self.applyDaVinciLook(activeLut, to: img).cropped(to: targetRect)
+      // 4. Film Flash
+      if segIdx > 0 && seg.transition == "flash" && localIn < seg.transitionDuration {
+        let flashAmt = max(0.0, 1.0 - localIn / seg.transitionDuration) * 0.58
+        let whiteFlash = CIImage(color: CIColor(red: 1.0, green: 0.96, blue: 0.88, alpha: CGFloat(flashAmt))).cropped(to: targetRect)
+        img = whiteFlash.composited(over: img).cropped(to: targetRect)
       }
 
       // Global Vignette & Film Grain
@@ -1775,46 +2109,25 @@ private final class CineCutPlayerController {
         img = monoGrain.applyingFilter("CIOverlayBlendMode", parameters: [kCIInputBackgroundImageKey: img]).cropped(to: targetRect)
       }
 
-      // Clip Transitions
-      if seg.transition == "dip_black" || seg.transition == "dissolve" {
-        let fadeDur = seg.transitionDuration
-        var mult = 1.0
-        if localIn < fadeDur && seg.timelineStart > 0.05 {
-          mult = min(mult, max(0.0, localIn / fadeDur))
+      // Optional Opening / Closing Master Fade (off by default so frame 0 is crisp!)
+      if masterFade {
+        var fadeAmt = 1.0
+        if tSec < 0.30 {
+          fadeAmt = max(0.0, tSec / 0.30)
+        } else if totalDurationSec - tSec < 0.65 {
+          fadeAmt = max(0.0, (totalDurationSec - tSec) / 0.65)
         }
-        if localOut < fadeDur && seg.timelineEnd < totalDurationSec - 0.05 {
-          mult = min(mult, max(0.0, localOut / fadeDur))
-        }
-        if mult < 0.999 {
+        if fadeAmt < 0.999 {
           img = img.applyingFilter("CIColorMatrix", parameters: [
-            "inputRVector": CIVector(x: CGFloat(mult), y: 0, z: 0, w: 0),
-            "inputGVector": CIVector(x: 0, y: CGFloat(mult), z: 0, w: 0),
-            "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(mult), w: 0),
+            "inputRVector": CIVector(x: CGFloat(fadeAmt), y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: CGFloat(fadeAmt), z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(fadeAmt), w: 0),
           ]).cropped(to: targetRect)
         }
-      } else if seg.transition == "flash" && localIn < seg.transitionDuration && seg.timelineStart > 0.05 {
-        let flashAmt = max(0.0, 1.0 - localIn / seg.transitionDuration) * 0.58
-        let whiteFlash = CIImage(color: CIColor(red: 1.0, green: 0.96, blue: 0.88, alpha: CGFloat(flashAmt))).cropped(to: targetRect)
-        img = whiteFlash.composited(over: img).cropped(to: targetRect)
       }
 
-      // Smooth Opening / Closing Master Fade
-      var masterFade = 1.0
-      if tSec < 0.30 {
-        masterFade = max(0.0, tSec / 0.30)
-      } else if totalDurationSec - tSec < 0.65 {
-        masterFade = max(0.0, (totalDurationSec - tSec) / 0.65)
-      }
-      if masterFade < 0.999 {
-        img = img.applyingFilter("CIColorMatrix", parameters: [
-          "inputRVector": CIVector(x: CGFloat(masterFade), y: 0, z: 0, w: 0),
-          "inputGVector": CIVector(x: 0, y: CGFloat(masterFade), z: 0, w: 0),
-          "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(masterFade), w: 0),
-        ]).cropped(to: targetRect)
-      }
-
-      // 2.39:1 Letterbox Bars
-      if letterbox {
+      // 2.39:1 Letterbox Bars (skip if canvas is already 2.39:1 to prevent double letterboxing)
+      if letterbox && aspectRatio != "2.39:1" {
         let barH = floor(renderSize.height * (aspectRatio == "9:16" ? 0.11 : 0.125))
         let black = CIImage(color: .black)
         let topBar = black.cropped(to: CGRect(x: 0, y: renderSize.height - barH, width: renderSize.width, height: barH))
@@ -1872,6 +2185,9 @@ private final class CineCutPlayerController {
 
   private func renderTimeline(args: [String: Any], result: @escaping FlutterResult) {
     let saveToPhotos = (args["saveToPhotos"] as? Bool) ?? false
+    renderGeneration += 1
+    let myGen = renderGeneration
+    renderCancelled = false
 
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self = self else { return }
@@ -1883,7 +2199,7 @@ private final class CineCutPlayerController {
       }
 
       let outDir = Self.docsSubdir("cinecut_exports")
-      let outURL = outDir.appendingPathComponent("CINECUT_\(Int(Date().timeIntervalSince1970)).mp4")
+      let outURL = outDir.appendingPathComponent("CINECUT_\(Int(Date().timeIntervalSince1970))_\(Int.random(in: 100...999)).mp4")
       try? FileManager.default.removeItem(at: outURL)
 
       let availablePresets = AVAssetExportSession.exportPresets(compatibleWith: built.composition)
@@ -1905,6 +2221,10 @@ private final class CineCutPlayerController {
       exporter.audioMix = built.audioMix
 
       DispatchQueue.main.async {
+        if self.renderCancelled || myGen != self.renderGeneration {
+          result(FlutterError(code: "cancelled", message: "Render dibatalkan.", details: nil))
+          return
+        }
         self.activeExportSession?.cancelExport()
         self.activeExportSession = exporter
         self.exportProgressTimer?.invalidate()
@@ -1912,34 +2232,52 @@ private final class CineCutPlayerController {
           guard let self = self, let exp = exporter else { return }
           self.channel?.invokeMethod("renderProgress", arguments: Double(exp.progress))
         }
-      }
 
-      exporter.exportAsynchronously {
-        DispatchQueue.main.async {
-          self.exportProgressTimer?.invalidate()
-          self.exportProgressTimer = nil
-          self.activeExportSession = nil
-          Self.sharedCIContext.clearCaches()
-
-          if exporter.status == .completed {
-            self.channel?.invokeMethod("renderProgress", arguments: 1.0)
-            if saveToPhotos {
-              self.saveVideoToPhotosInternal(outURL) { _ in }
+        exporter.exportAsynchronously {
+          DispatchQueue.main.async {
+            self.exportProgressTimer?.invalidate()
+            self.exportProgressTimer = nil
+            if self.activeExportSession === exporter {
+              self.activeExportSession = nil
             }
-            result([
-              "path": outURL.path,
-              "duration": built.totalDuration,
-              "width": Int(built.renderSize.width),
-              "height": Int(built.renderSize.height),
-            ])
-          } else if exporter.status == .cancelled {
-            result(FlutterError(code: "cancelled", message: "Render dibatalkan.", details: nil))
-          } else {
-            result(FlutterError(
-              code: "render_failed",
-              message: exporter.error?.localizedDescription ?? "Gagal merender video timeline.",
-              details: nil
-            ))
+            Self.sharedCIContext.clearCaches()
+
+            if exporter.status == .completed {
+              self.channel?.invokeMethod("renderProgress", arguments: 1.0)
+              if saveToPhotos {
+                self.saveVideoToPhotosInternal(outURL) { saveErr in
+                  DispatchQueue.main.async {
+                    result([
+                      "path": outURL.path,
+                      "duration": built.totalDuration,
+                      "width": Int(built.renderSize.width),
+                      "height": Int(built.renderSize.height),
+                      "savedToPhotos": saveErr == nil,
+                      "saveError": saveErr?.localizedDescription ?? "",
+                    ])
+                  }
+                }
+              } else {
+                result([
+                  "path": outURL.path,
+                  "duration": built.totalDuration,
+                  "width": Int(built.renderSize.width),
+                  "height": Int(built.renderSize.height),
+                  "savedToPhotos": false,
+                  "saveError": "",
+                ])
+              }
+            } else if exporter.status == .cancelled {
+              try? FileManager.default.removeItem(at: outURL)
+              result(FlutterError(code: "cancelled", message: "Render dibatalkan.", details: nil))
+            } else {
+              try? FileManager.default.removeItem(at: outURL)
+              result(FlutterError(
+                code: "render_failed",
+                message: exporter.error?.localizedDescription ?? "Gagal merender video timeline.",
+                details: nil
+              ))
+            }
           }
         }
       }
@@ -2004,7 +2342,7 @@ private final class CineCutPlayerController {
         }
 
       var items = [[String: Any]]()
-      let thumbDir = Self.docsSubdir("cinecut_thumbs")
+      let thumbDir = Self.cachesSubdir("cinecut_thumbs")
       for url in sorted {
         let vals = try? url.resourceValues(forKeys: [.creationDateKey, .fileSizeKey])
         let asset = AVURLAsset(url: url)
@@ -2062,8 +2400,11 @@ private final class CineCutMediaPicker: NSObject, PHPickerViewControllerDelegate
     }
 
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-    let destDir = docs.appendingPathComponent("cinecut_media", isDirectory: true)
+    var destDir = docs.appendingPathComponent("cinecut_media", isDirectory: true)
     try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+    var resVals = URLResourceValues()
+    resVals.isExcludedFromBackup = true
+    try? destDir.setResourceValues(resVals)
 
     let group = DispatchGroup()
     let lock = NSLock()

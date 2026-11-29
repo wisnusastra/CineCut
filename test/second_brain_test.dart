@@ -180,4 +180,101 @@ void main() {
     final resetT = resetC.resetTransform();
     expect(resetT.hasTransform, isFalse);
   });
+
+  test('safeClampDouble and short clips/songs never throw ArgumentError', () {
+    expect(safeClampDouble(5.0, 2.0, 1.0), equals(1.0));
+    expect(safeClampDouble(double.nan, 0.0, 10.0), equals(0.0));
+
+    // Ultra-short 0.12s clip must not throw on timelineDuration or toNativeMap
+    const tinyClip = TimelineClip(
+      id: 'tiny',
+      sourceClipId: 'c_tiny',
+      path: '/tmp/tiny.mov',
+      name: 'TINY',
+      thumbPath: '',
+      sourceStart: 0.0,
+      sourceEnd: 0.12,
+      sourceDuration: 0.12,
+      volume: 1.8, // must clamp to 1.0 for AVAudioMix
+    );
+    expect(tinyClip.timelineDuration, greaterThan(0.0));
+    expect(tinyClip.toNativeMap()['volume'], lessThanOrEqualTo(1.0));
+
+    // Ultra-short 3.5s song must build monotonic blueprint without throwing
+    final shortSong = MusicAnalysis(
+      path: '/tmp/short.m4a',
+      name: 'Short Loop',
+      duration: 3.5,
+      bpm: 120.0,
+      beats: const [0.5, 1.0, 1.5, 2.0, 2.5, 3.0],
+      dropSec: 2.0,
+      waveform: List<double>.filled(64, 0.5),
+      energyCurve: List<double>.filled(40, 0.5),
+      avgEnergy: 0.6,
+      paceProfile: 'high_energy_drop',
+      sections: const [
+        MusicSection(label: 'Intro', start: 0.0, end: 1.0, energy: 0.4),
+        MusicSection(label: 'Drop', start: 1.0, end: 3.5, energy: 0.9),
+      ],
+    );
+    final bp = brain.buildOfflineBlueprint(music: shortSong, musicStartSec: 1.0);
+    expect(bp.shots, isNotEmpty);
+    for (final s in bp.shots) {
+      expect(s.endSec, greaterThanOrEqualTo(s.startSec));
+    }
+
+    // Ultra-short 0.25s analyzed clips must not throw in Offline Director
+    const tinyAnalyzed = [
+      AnalyzedClip(
+        id: 't1',
+        path: '/tmp/t1.mov',
+        name: 'T1',
+        duration: 0.25,
+        width: 1080,
+        height: 1920,
+        fps: 30,
+        isPortrait: true,
+        hasAudio: false,
+        hasDialogue: false,
+        audioRms: 0.0,
+        brightness: 0.5,
+        sharpness: 0.8,
+        motionScore: 0.2,
+        bestStartSec: 0.0,
+        bestEndSec: 0.25,
+        thumbPath: '',
+        keyframesBase64: [],
+      ),
+      AnalyzedClip(
+        id: 't2',
+        path: '/tmp/t2.mov',
+        name: 'T2',
+        duration: 0.30,
+        width: 1080,
+        height: 1920,
+        fps: 60,
+        isPortrait: true,
+        hasAudio: false,
+        hasDialogue: false,
+        audioRms: 0.0,
+        brightness: 0.5,
+        sharpness: 0.9,
+        motionScore: 0.8,
+        bestStartSec: 0.0,
+        bestEndSec: 0.30,
+        thumbPath: '',
+        keyframesBase64: [],
+      ),
+    ];
+    final cut = brain.buildOfflineDirectedCut(
+      clips: tinyAnalyzed,
+      music: shortSong,
+      musicStartSec: 0.5,
+    );
+    expect(cut.clips.length, equals(2));
+    for (final seg in cut.clips) {
+      expect(seg.sourceEnd, lessThanOrEqualTo(seg.sourceDuration));
+      expect(seg.sourceEnd, greaterThan(seg.sourceStart));
+    }
+  });
 }

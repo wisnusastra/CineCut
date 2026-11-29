@@ -122,7 +122,18 @@ class _VideoPreviewScreenState extends ConsumerState<VideoPreviewScreen> {
             ),
           ),
           IconButton(
-            onPressed: () => Share.shareXFiles([XFile(widget.videoPath)]),
+            onPressed: () async {
+              try {
+                final box = context.findRenderObject() as RenderBox?;
+                final origin = box != null
+                    ? box.localToGlobal(Offset.zero) & box.size
+                    : const Rect.fromLTWH(0, 0, 1, 1);
+                await Share.shareXFiles(
+                  [XFile(widget.videoPath)],
+                  sharePositionOrigin: origin,
+                );
+              } catch (_) {}
+            },
             icon: const Icon(CupertinoIcons.share, color: Colors.white),
           ),
         ],
@@ -153,7 +164,10 @@ class _VideoPreviewScreenState extends ConsumerState<VideoPreviewScreen> {
                           setState(() {});
                         },
                         child: AspectRatio(
-                          aspectRatio: ctrl.value.aspectRatio,
+                          aspectRatio: (ctrl.value.aspectRatio.isFinite &&
+                                  ctrl.value.aspectRatio > 0.05)
+                              ? ctrl.value.aspectRatio
+                              : (9.0 / 16.0),
                           child: VideoPlayer(ctrl),
                         ),
                       ),
@@ -178,12 +192,16 @@ class _VideoPreviewScreenState extends ConsumerState<VideoPreviewScreen> {
                 children: [
                   Expanded(
                     child: ElevatedButton.icon(
-                      onPressed: _saving ? null : _saveToPhotos,
+                      onPressed: (_saving || _savedToPhotos) ? null : _saveToPhotos,
                       style: ElevatedButton.styleFrom(
                         backgroundColor: _savedToPhotos
                             ? AppTheme.cinemaGreen
                             : AppTheme.cinemaAmber,
+                        disabledBackgroundColor: _savedToPhotos
+                            ? AppTheme.cinemaGreen
+                            : AppTheme.cinemaAmber.withValues(alpha: 0.5),
                         foregroundColor: Colors.black,
+                        disabledForegroundColor: Colors.black,
                         padding: const EdgeInsets.symmetric(vertical: 13),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(12),

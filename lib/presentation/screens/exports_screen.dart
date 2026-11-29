@@ -77,9 +77,16 @@ class ExportsScreen extends ConsumerWidget {
                       borderRadius: BorderRadius.circular(10),
                     ),
                     clipBehavior: Clip.antiAlias,
-                    child: item.thumbPath.isNotEmpty &&
-                            File(item.thumbPath).existsSync()
-                        ? Image.file(File(item.thumbPath), fit: BoxFit.cover)
+                    child: item.thumbPath.isNotEmpty
+                        ? Image.file(
+                            File(item.thumbPath),
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, __, ___) => const Icon(
+                              Icons.play_circle_outline_rounded,
+                              color: AppTheme.cinemaAmber,
+                              size: 28,
+                            ),
+                          )
                         : const Icon(Icons.play_circle_outline_rounded,
                             color: AppTheme.cinemaAmber, size: 28),
                   ),
@@ -110,12 +117,49 @@ class ExportsScreen extends ConsumerWidget {
                     ),
                   ),
                   IconButton(
-                    onPressed: () => Share.shareXFiles([XFile(item.path)]),
+                    onPressed: () async {
+                      try {
+                        final box = context.findRenderObject() as RenderBox?;
+                        final origin = box != null
+                            ? box.localToGlobal(Offset.zero) & box.size
+                            : const Rect.fromLTWH(0, 0, 1, 1);
+                        await Share.shareXFiles(
+                          [XFile(item.path)],
+                          sharePositionOrigin: origin,
+                        );
+                      } catch (_) {}
+                    },
                     icon: const Icon(CupertinoIcons.share,
                         size: 19, color: AppTheme.textPrimary),
                   ),
                   IconButton(
-                    onPressed: () => notifier.deleteExport(item.path),
+                    onPressed: () async {
+                      final confirmed = await showCupertinoDialog<bool>(
+                        context: context,
+                        builder: (dCtx) => CupertinoAlertDialog(
+                          title: Text(s.isId ? 'Hapus Video Master?' : 'Delete Master Video?'),
+                          content: Text(
+                            s.isId
+                                ? 'File "${item.name}" akan dihapus permanen dari CineCut.'
+                                : '"${item.name}" will be permanently deleted from CineCut.',
+                          ),
+                          actions: [
+                            CupertinoDialogAction(
+                              onPressed: () => Navigator.of(dCtx).pop(false),
+                              child: Text(s.cancel),
+                            ),
+                            CupertinoDialogAction(
+                              isDestructiveAction: true,
+                              onPressed: () => Navigator.of(dCtx).pop(true),
+                              child: Text(s.delete),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirmed == true) {
+                        await notifier.deleteExport(item.path);
+                      }
+                    },
                     icon: const Icon(Icons.delete_outline_rounded,
                         size: 19, color: AppTheme.cinemaRed),
                   ),

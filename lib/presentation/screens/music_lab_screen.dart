@@ -19,10 +19,18 @@ class MusicLabScreen extends ConsumerStatefulWidget {
 
 class _MusicLabScreenState extends ConsumerState<MusicLabScreen> {
   final TextEditingController _themeCtrl = TextEditingController();
+  final FocusNode _themeFocus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    _themeCtrl.text = ref.read(cineCutProvider).conceptThemeHint;
+  }
 
   @override
   void dispose() {
     _themeCtrl.dispose();
+    _themeFocus.dispose();
     super.dispose();
   }
 
@@ -33,11 +41,70 @@ class _MusicLabScreenState extends ConsumerState<MusicLabScreen> {
     final notifier = ref.read(cineCutProvider.notifier);
     final music = st.music;
     final bp = st.blueprint;
+    if (!_themeFocus.hasFocus && _themeCtrl.text != st.conceptThemeHint) {
+      _themeCtrl.text = st.conceptThemeHint;
+    }
 
     return ListView(
       physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
       children: [
+        if (st.statusMessage != null) ...[
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: AppTheme.cinemaAmber.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: AppTheme.cinemaAmber.withValues(alpha: 0.4)),
+            ),
+            child: Row(
+              children: [
+                const CupertinoActivityIndicator(radius: 7, color: AppTheme.cinemaAmber),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    st.statusMessage!,
+                    style: const TextStyle(
+                      color: AppTheme.cinemaAmber,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (st.errorMessage != null) ...[
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: AppTheme.cinemaRed.withValues(alpha: 0.18),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: AppTheme.cinemaRed.withValues(alpha: 0.55)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.error_outline, size: 15, color: AppTheme.cinemaRed),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    st.errorMessage!,
+                    style: const TextStyle(color: Colors.white, fontSize: 11.5),
+                  ),
+                ),
+                GestureDetector(
+                  onTap: notifier.clearError,
+                  child: const Icon(Icons.close, size: 16, color: Colors.white70),
+                ),
+              ],
+            ),
+          ),
+        ],
         // Top Mode Banner
         Row(
           children: [
@@ -246,6 +313,7 @@ class _MusicLabScreenState extends ConsumerState<MusicLabScreen> {
                 const SizedBox(height: 8),
                 TextField(
                   controller: _themeCtrl,
+                  focusNode: _themeFocus,
                   onChanged: notifier.setConceptThemeHint,
                   style: const TextStyle(color: AppTheme.textPrimary, fontSize: 13),
                   decoration: InputDecoration(
@@ -350,6 +418,7 @@ class _MusicLabScreenState extends ConsumerState<MusicLabScreen> {
             _ShotBlueprintCard(
               shot: shot,
               isId: s.isId,
+              isAttaching: st.busyAttachingShotId == shot.id,
               onToggle: () {
                 HapticFeedback.selectionClick();
                 notifier.toggleShotCompleted(shot.id);
@@ -493,12 +562,14 @@ class _BlueprintOverviewCard extends StatelessWidget {
 class _ShotBlueprintCard extends StatelessWidget {
   final ShotItem shot;
   final bool isId;
+  final bool isAttaching;
   final VoidCallback onToggle;
   final VoidCallback onAttachClip;
 
   const _ShotBlueprintCard({
     required this.shot,
     required this.isId,
+    this.isAttaching = false,
     required this.onToggle,
     required this.onAttachClip,
   });
@@ -537,23 +608,27 @@ class _ShotBlueprintCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: (shot.isDropMoment
+              Flexible(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: (shot.isDropMoment
+                            ? AppTheme.cinemaAmber
+                            : AppTheme.cinemaCyan)
+                        .withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                  child: Text(
+                    '${shot.startSec.toStringAsFixed(1)}s–${shot.endSec.toStringAsFixed(1)}s · ${shot.sectionLabel}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.monoStyle(
+                      color: shot.isDropMoment
                           ? AppTheme.cinemaAmber
-                          : AppTheme.cinemaCyan)
-                      .withValues(alpha: 0.16),
-                  borderRadius: BorderRadius.circular(5),
-                ),
-                child: Text(
-                  '${shot.startSec.toStringAsFixed(1)}s–${shot.endSec.toStringAsFixed(1)}s · ${shot.sectionLabel}',
-                  style: AppTheme.monoStyle(
-                    color: shot.isDropMoment
-                        ? AppTheme.cinemaAmber
-                        : AppTheme.cinemaCyan,
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.w800,
+                          : AppTheme.cinemaCyan,
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
                 ),
               ),
@@ -565,7 +640,7 @@ class _ShotBlueprintCard extends StatelessWidget {
                   fontSize: 9.5,
                 ),
               ),
-              const Spacer(),
+              const SizedBox(width: 6),
               Text(
                 '${shot.recommendedFps}fps',
                 style: AppTheme.monoStyle(color: AppTheme.textMuted, fontSize: 9.5),
@@ -604,7 +679,7 @@ class _ShotBlueprintCard extends StatelessWidget {
                 ),
               ),
               GestureDetector(
-                onTap: onAttachClip,
+                onTap: isAttaching ? null : onAttachClip,
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
                   decoration: BoxDecoration(
@@ -618,18 +693,20 @@ class _ShotBlueprintCard extends StatelessWidget {
                           : AppTheme.hairline,
                     ),
                   ),
-                  child: Text(
-                    shot.attachedClipPath != null
-                        ? (isId ? '✓ Klip Terpasang' : '✓ Clip Linked')
-                        : (isId ? '+ Pasang Klip' : '+ Attach Clip'),
-                    style: TextStyle(
-                      color: shot.attachedClipPath != null
-                          ? AppTheme.cinemaGreen
-                          : AppTheme.cinemaAmber,
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
+                  child: isAttaching
+                      ? const CupertinoActivityIndicator(radius: 7, color: AppTheme.cinemaAmber)
+                      : Text(
+                          shot.attachedClipPath != null
+                              ? (isId ? '✓ Klip Terpasang' : '✓ Clip Linked')
+                              : (isId ? '+ Pasang Klip' : '+ Attach Clip'),
+                          style: TextStyle(
+                            color: shot.attachedClipPath != null
+                                ? AppTheme.cinemaGreen
+                                : AppTheme.cinemaAmber,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
                 ),
               ),
             ],

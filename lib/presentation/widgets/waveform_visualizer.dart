@@ -112,9 +112,10 @@ class _WaveformPainter extends CustomPainter {
       ),
       textDirection: TextDirection.ltr,
     )..layout();
+    final maxLabelX = size.width > tp.width ? (size.width - tp.width) : 0.0;
     final labelX = (dropX + 8 + tp.width > size.width)
-        ? (dropX - tp.width - 8).clamp(0.0, size.width - tp.width)
-        : dropX + 8;
+        ? safeClampDouble(dropX - tp.width - 8, 0.0, maxLabelX)
+        : safeClampDouble(dropX + 8, 0.0, maxLabelX);
     tp.paint(canvas, Offset(labelX, 0));
   }
 

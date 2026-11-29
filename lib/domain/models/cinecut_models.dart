@@ -1,3 +1,12 @@
+/// Safe clamp that never throws [ArgumentError] if [maxVal] < [minVal] or [value] is NaN/infinite.
+double safeClampDouble(double value, double minVal, double maxVal) {
+  if (!value.isFinite) return minVal;
+  if (maxVal < minVal) return maxVal;
+  if (value < minVal) return minVal;
+  if (value > maxVal) return maxVal;
+  return value;
+}
+
 class MusicSection {
   final String label;
   final double start;
@@ -161,6 +170,7 @@ class MusicBlueprint {
   final String editingStyleSummary;
   final List<ShotItem> shots;
   final bool generatedByAi;
+  final String? aiFallbackReason;
 
   const MusicBlueprint({
     required this.conceptTitle,
@@ -171,6 +181,7 @@ class MusicBlueprint {
     required this.editingStyleSummary,
     required this.shots,
     required this.generatedByAi,
+    this.aiFallbackReason,
   });
 
   MusicBlueprint copyWith({List<ShotItem>? shots}) {
@@ -183,6 +194,7 @@ class MusicBlueprint {
       editingStyleSummary: editingStyleSummary,
       shots: shots ?? this.shots,
       generatedByAi: generatedByAi,
+      aiFallbackReason: aiFallbackReason,
     );
   }
 }
@@ -338,10 +350,13 @@ class TimelineClip {
     this.lutPreset = 'none',
   });
 
-  double get timelineDuration =>
-      ((sourceEnd - sourceStart).clamp(0.15, sourceDuration) /
-              speed.clamp(0.25, 4.0))
-          .clamp(0.15, 600.0);
+  double get timelineDuration {
+    final safeSrcDur = sourceDuration > 0.05 ? sourceDuration : 0.15;
+    final minSpan = safeSrcDur < 0.15 ? safeSrcDur : 0.15;
+    final span = safeClampDouble(sourceEnd - sourceStart, minSpan, safeSrcDur);
+    final sp = safeClampDouble(speed, 0.25, 4.0);
+    return safeClampDouble(span / sp, 0.10, 600.0);
+  }
 
   bool get hasColorGrade =>
       exposure.abs() > 0.01 ||
@@ -453,7 +468,7 @@ class TimelineClip {
         'speed': speed,
         'transition': transition,
         'transitionDuration': transitionDuration,
-        'volume': volume,
+        'volume': safeClampDouble(volume, 0.0, 1.0),
         'muted': muted,
         'hasDialogue': hasDialogue,
         'isDropCue': isDropCue,
@@ -481,6 +496,7 @@ class GlobalPolish {
   final int fps; // 24, 30, 60
   final String colorProfile; // srgb, p3
   final bool letterbox;
+  final bool masterFade;
   final double filmGrain;
   final double vignette;
   final double cinemaContrast;
@@ -504,6 +520,7 @@ class GlobalPolish {
     this.fps = 24,
     this.colorProfile = 'srgb',
     this.letterbox = false,
+    this.masterFade = false,
     this.filmGrain = 0.16,
     this.vignette = 0.18,
     this.cinemaContrast = 0.12,
@@ -528,6 +545,7 @@ class GlobalPolish {
     int? fps,
     String? colorProfile,
     bool? letterbox,
+    bool? masterFade,
     double? filmGrain,
     double? vignette,
     double? cinemaContrast,
@@ -551,6 +569,7 @@ class GlobalPolish {
       fps: fps ?? this.fps,
       colorProfile: colorProfile ?? this.colorProfile,
       letterbox: letterbox ?? this.letterbox,
+      masterFade: masterFade ?? this.masterFade,
       filmGrain: filmGrain ?? this.filmGrain,
       vignette: vignette ?? this.vignette,
       cinemaContrast: cinemaContrast ?? this.cinemaContrast,
@@ -612,6 +631,7 @@ class DirectedCutResult {
   final String suggestedSubtitle;
   final String suggestedTitleStyle;
   final bool generatedByAi;
+  final String? aiFallbackReason;
 
   const DirectedCutResult({
     required this.clips,
@@ -620,6 +640,7 @@ class DirectedCutResult {
     required this.suggestedSubtitle,
     required this.suggestedTitleStyle,
     required this.generatedByAi,
+    this.aiFallbackReason,
   });
 }
 

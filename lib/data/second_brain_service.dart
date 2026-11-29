@@ -21,34 +21,61 @@ class SecondBrainService {
     required MusicAnalysis music,
     required String themeHint,
     required bool isId,
+    double musicStartSec = 0.0,
     String? geminiApiKey,
     String geminiModel = 'gemini-2.5-flash',
     ({String base64, String mimeType, double duration})? audioSnippet,
   }) async {
     final key = (geminiApiKey ?? '').trim();
+    String? fallbackReason;
     if (key.isNotEmpty && audioSnippet != null && audioSnippet.base64.isNotEmpty) {
       try {
-        final aiResult = await _callGeminiBlueprint(
+        final aiOutcome = await _callGeminiBlueprint(
           apiKey: key,
           model: geminiModel,
           music: music,
+          musicStartSec: musicStartSec,
           themeHint: themeHint,
           audioSnippet: audioSnippet,
           isId: isId,
         );
-        if (aiResult != null && aiResult.shots.isNotEmpty) {
-          return aiResult;
+        if (aiOutcome.blueprint != null && aiOutcome.blueprint!.shots.isNotEmpty) {
+          return aiOutcome.blueprint!;
         }
-      } catch (_) {
-        // Fall through cleanly to offline DSP blueprint so user is never blocked.
+        fallbackReason = aiOutcome.error ??
+            (isId
+                ? 'Respons Gemini kosong — memakai Offline DSP.'
+                : 'Empty Gemini response — using Offline DSP.');
+      } catch (e) {
+        fallbackReason = isId
+            ? 'Gemini gagal ($e) — memakai Offline DSP.'
+            : 'Gemini failed ($e) — using Offline DSP.';
       }
     }
-    return buildOfflineBlueprint(music: music, themeHint: themeHint, isId: isId);
+    final offline = buildOfflineBlueprint(
+      music: music,
+      musicStartSec: musicStartSec,
+      themeHint: themeHint,
+      isId: isId,
+    );
+    if (fallbackReason == null) return offline;
+    return MusicBlueprint(
+      conceptTitle: offline.conceptTitle,
+      moodSummary: offline.moodSummary,
+      lyricsOrVibeInsight: offline.lyricsOrVibeInsight,
+      recommendedCineLensTone: offline.recommendedCineLensTone,
+      recommendedFps: offline.recommendedFps,
+      editingStyleSummary: offline.editingStyleSummary,
+      shots: offline.shots,
+      generatedByAi: false,
+      aiFallbackReason: fallbackReason,
+    );
   }
 
   /// 100% Offline Musical Shot List Generator aligned to real DSP sections & drop.
   MusicBlueprint buildOfflineBlueprint({
     required MusicAnalysis music,
+    double musicStartSec = 0.0,
     String themeHint = '',
     bool isId = true,
   }) {
@@ -57,8 +84,17 @@ class SecondBrainService {
     final isDrop = music.paceProfile == 'high_energy_drop';
     final isDynamic = music.paceProfile == 'dynamic_upbeat';
 
-    final targetTotal = math.min(music.duration, isDrop ? 28.0 : 34.0);
-    final dropAt = music.dropSec.clamp(4.0, math.max(5.0, targetTotal - 5.0));
+    final effDur = math.max(3.0, music.duration - math.max(0.0, musicStartSec));
+    final targetTotal = math.min(effDur, isDrop ? 28.0 : 34.0);
+    final rawDrop = music.dropSec - math.max(0.0, musicStartSec);
+    final shiftedDrop = (rawDrop > 1.2 && rawDrop < targetTotal - 1.0)
+        ? rawDrop
+        : targetTotal * 0.42;
+    final dropAt = safeClampDouble(
+      shiftedDrop,
+      math.min(4.0, targetTotal * 0.35),
+      math.max(targetTotal * 0.45, targetTotal - 5.0),
+    );
 
     final String tone;
     final int fps;
@@ -103,10 +139,18 @@ class SecondBrainService {
           : 'Narrative cuts (2–3s) aligned to musical bars, natural J/L-cuts & subtle film grain.';
     }
 
-    final introEnd = math.max(2.5, math.min(dropAt * 0.45, 5.5));
-    final buildMid = (introEnd + dropAt) * 0.5;
-    final dropPeakEnd = math.min(targetTotal - 3.0, dropAt + (isDrop ? 4.5 : 6.0));
-    final secondDropEnd = math.min(targetTotal - 2.5, dropPeakEnd + (isDrop ? 4.0 : 5.0));
+    final introEnd = safeClampDouble(dropAt * 0.45, math.min(1.0, dropAt * 0.4), math.min(5.5, dropAt * 0.65));
+    final buildMid = safeClampDouble((introEnd + dropAt) * 0.5, introEnd + 0.4, math.max(introEnd + 0.5, dropAt - 0.4));
+    final dropPeakEnd = safeClampDouble(
+      dropAt + (isDrop ? 4.5 : 6.0),
+      dropAt + 0.6,
+      math.max(dropAt + 0.8, targetTotal - 2.0),
+    );
+    final secondDropEnd = safeClampDouble(
+      dropPeakEnd + (isDrop ? 4.0 : 5.0),
+      dropPeakEnd,
+      math.max(dropPeakEnd, targetTotal - 1.5),
+    );
 
     final themePrefix = cleanTheme.isNotEmpty ? '[$cleanTheme] ' : '';
 
@@ -234,6 +278,7 @@ class SecondBrainService {
   Future<DirectedCutResult> directTimelineCut({
     required List<AnalyzedClip> clips,
     MusicAnalysis? music,
+    double musicStartSec = 0.0,
     required String vibe,
     required String brief,
     required bool isId,
@@ -253,32 +298,51 @@ class SecondBrainService {
     }
 
     final key = (geminiApiKey ?? '').trim();
+    String? fallbackReason;
     if (key.isNotEmpty) {
       try {
-        final aiCut = await _callGeminiDirector(
+        final aiOutcome = await _callGeminiDirector(
           apiKey: key,
           model: geminiModel,
           clips: clips,
           music: music,
+          musicStartSec: musicStartSec,
           audioSnippet: audioSnippet,
           vibe: vibe,
           brief: brief,
           isId: isId,
         );
-        if (aiCut != null && aiCut.clips.isNotEmpty) {
-          return aiCut;
+        if (aiOutcome.result != null && aiOutcome.result!.clips.isNotEmpty) {
+          return aiOutcome.result!;
         }
-      } catch (_) {
-        // Gracefully fall back to Offline Smart Director.
+        fallbackReason = aiOutcome.error ??
+            (isId
+                ? 'Respons Gemini kosong — memakai Offline DSP.'
+                : 'Empty Gemini response — using Offline DSP.');
+      } catch (e) {
+        fallbackReason = isId
+            ? 'Gemini gagal ($e) — memakai Offline DSP.'
+            : 'Gemini failed ($e) — using Offline DSP.';
       }
     }
 
-    return buildOfflineDirectedCut(
+    final offline = buildOfflineDirectedCut(
       clips: clips,
       music: music,
+      musicStartSec: musicStartSec,
       vibe: vibe,
       brief: brief,
       isId: isId,
+    );
+    if (fallbackReason == null) return offline;
+    return DirectedCutResult(
+      clips: offline.clips,
+      rationale: offline.rationale,
+      suggestedTitle: offline.suggestedTitle,
+      suggestedSubtitle: offline.suggestedSubtitle,
+      suggestedTitleStyle: offline.suggestedTitleStyle,
+      generatedByAi: false,
+      aiFallbackReason: fallbackReason,
     );
   }
 
@@ -288,14 +352,16 @@ class SecondBrainService {
   DirectedCutResult buildOfflineDirectedCut({
     required List<AnalyzedClip> clips,
     MusicAnalysis? music,
+    double musicStartSec = 0.0,
     String vibe = 'auto',
     String brief = '',
     bool isId = true,
   }) {
     final pace = _resolveEffectivePace(music: music, vibe: vibe);
     final bpm = music?.bpm ?? (pace == 'chill_lofi' ? 84.0 : pace == 'high_energy_drop' ? 128.0 : 106.0);
-    final beatSec = 60.0 / bpm.clamp(68.0, 172.0);
-    final dropSec = music?.dropSec ?? 7.5;
+    final beatSec = 60.0 / safeClampDouble(bpm, 68.0, 172.0);
+    final rawDrop = music != null ? (music.dropSec - math.max(0.0, musicStartSec)) : 7.5;
+    final dropSec = rawDrop >= 1.2 ? rawDrop : 6.0;
 
     // 1. Score & Story-Sort clips:
     //    - Opener / Hook: sharp, moderate-to-calm, decent exposure
@@ -359,18 +425,28 @@ class SecondBrainService {
         speed = 1.25;
       }
 
-      // Snap to golden segment (skip camera shake at start/end!)
-      final usableStart = c.bestStartSec.clamp(0.0, math.max(0.0, c.duration - 0.5));
-      final usableEnd = c.bestEndSec.clamp(usableStart + 0.4, c.duration);
-      final usableSpan = usableEnd - usableStart;
-      final neededSourceDur = (desiredDur * speed).clamp(0.5, usableSpan);
+      // Snap to golden segment (skip camera shake at start/end!) safely even for short clips
+      final safeDur = math.max(0.15, c.duration);
+      final minClipSpan = math.min(0.4, safeDur);
+      final usableStart = safeClampDouble(c.bestStartSec, 0.0, math.max(0.0, safeDur - minClipSpan));
+      final usableEnd = safeClampDouble(c.bestEndSec, math.min(safeDur, usableStart + minClipSpan), safeDur);
+      final usableSpan = math.max(minClipSpan, usableEnd - usableStart);
+      final minNeeded = math.min(0.5, usableSpan);
+      final neededSourceDur = safeClampDouble(desiredDur * speed, minNeeded, usableSpan);
 
       // Center inside golden segment unless dialogue clip (keep from bestStart)
       final start = c.hasDialogue
           ? usableStart
-          : (usableStart + math.max(0.0, (usableSpan - neededSourceDur) * 0.35))
-              .clamp(0.0, math.max(0.0, c.duration - 0.4));
-      final end = (start + neededSourceDur).clamp(start + 0.35, c.duration);
+          : safeClampDouble(
+              usableStart + math.max(0.0, (usableSpan - neededSourceDur) * 0.35),
+              0.0,
+              math.max(0.0, safeDur - minClipSpan),
+            );
+      final end = safeClampDouble(
+        start + neededSourceDur,
+        math.min(safeDur, start + math.min(0.35, safeDur)),
+        safeDur,
+      );
 
       final String transition;
       if (isOpener) {
@@ -497,31 +573,41 @@ class SecondBrainService {
   // GEMINI 2.5 FLASH MULTIMODAL REST CALLS (AUDIO + VISION + STRUCTURED JSON)
   // --------------------------------------------------------------------------
 
-  Future<MusicBlueprint?> _callGeminiBlueprint({
+  Future<({MusicBlueprint? blueprint, String? error})> _callGeminiBlueprint({
     required String apiKey,
     required String model,
     required MusicAnalysis music,
+    required double musicStartSec,
     required String themeHint,
     required ({String base64, String mimeType, double duration}) audioSnippet,
     required bool isId,
   }) async {
     final lang = isId ? 'Indonesian' : 'English';
+    final offset = math.max(0.0, musicStartSec);
+    final effDur = math.max(1.0, music.duration - offset);
+    final shiftedDrop = (music.dropSec - offset) > 0.5
+        ? (music.dropSec - offset)
+        : math.min(effDur * 0.42, 10.0);
     final sectionsSummary = music.sections
-        .map((s) => '${s.label}: ${s.start.toStringAsFixed(1)}s-${s.end.toStringAsFixed(1)}s (energy ${s.energy.toStringAsFixed(2)})')
+        .map((s) {
+          final st = math.max(0.0, s.start - offset);
+          final en = math.max(st, s.end - offset);
+          return '${s.label}: ${st.toStringAsFixed(1)}s-${en.toStringAsFixed(1)}s (energy ${s.energy.toStringAsFixed(2)})';
+        })
         .join(', ');
 
     final prompt = '''
 You are an elite Cinema Director & Music Video Editor partnering with CineLens iOS (which has real film LUTs: Metro Teal Night, Blue Hour Rooftop, Orange & Teal, Nordic Slate, Tokyo Petrol 500T, Cool Chrome 100, CineStill 800T, Kodak Portra 400, Kodak 2383, Leica Chiaroscuro, Fuji Classic Chrome).
 
 Listen carefully to the attached music track (tempo, instruments, mood, vocals/lyrics, build-up, and beat drop).
-On-device DSP telemetry:
-- Track duration: ${music.duration.toStringAsFixed(1)}s (snippet: ${audioSnippet.duration.toStringAsFixed(1)}s)
+On-device DSP telemetry (timestamps relative to the attached audio snippet starting at 0.0s):
+- Effective duration: ${effDur.toStringAsFixed(1)}s (snippet: ${audioSnippet.duration.toStringAsFixed(1)}s)
 - Measured BPM: ${music.bpm.toStringAsFixed(1)}
-- Main Beat Drop timestamp: ${music.dropSec.toStringAsFixed(2)}s
+- Main Beat Drop timestamp: ${shiftedDrop.toStringAsFixed(2)}s
 - Sections: $sectionsSummary
 - User creative theme (optional): ${themeHint.isEmpty ? 'Auto-invent from the song mood & lyrics!' : themeHint}
 
-Create a practical, inspiring second-by-second shooting blueprint & shot list (5 to 7 shots covering 0s up to ~${math.min(music.duration, 35.0).toStringAsFixed(1)}s, placing a hero shot right at the Beat Drop ${music.dropSec.toStringAsFixed(1)}s).
+Create a practical, inspiring second-by-second shooting blueprint & shot list (5 to 7 shots covering 0s up to ~${math.min(effDur, 35.0).toStringAsFixed(1)}s, placing a hero shot right at the Beat Drop ${shiftedDrop.toStringAsFixed(1)}s).
 Write all user-facing text in crisp, evocative $lang.
 
 Return ONLY valid JSON matching this exact schema:
@@ -549,7 +635,7 @@ Return ONLY valid JSON matching this exact schema:
 }
 ''';
 
-    final jsonMap = await _postGeminiJson(
+    final res = await _postGeminiJson(
       apiKey: apiKey,
       model: model,
       parts: [
@@ -562,15 +648,25 @@ Return ONLY valid JSON matching this exact schema:
         {'text': prompt},
       ],
     );
-    if (jsonMap == null) return null;
+    final jsonMap = res.json;
+    if (jsonMap == null) return (blueprint: null, error: res.error);
 
     final rawShots = (jsonMap['shots'] as List?) ?? const [];
     final shots = <ShotItem>[];
+    final maxShotDur = math.max(1.0, effDur);
     for (var i = 0; i < rawShots.length; i++) {
       final m = rawShots[i];
       if (m is! Map) continue;
-      final start = ((m['startSec'] as num?) ?? (i * 4.0)).toDouble().clamp(0.0, music.duration);
-      final end = ((m['endSec'] as num?) ?? (start + 4.0)).toDouble().clamp(start + 0.5, music.duration);
+      final start = safeClampDouble(
+        ((m['startSec'] as num?) ?? (i * 4.0)).toDouble(),
+        0.0,
+        math.max(0.0, maxShotDur - 0.5),
+      );
+      final end = safeClampDouble(
+        ((m['endSec'] as num?) ?? (start + 4.0)).toDouble(),
+        math.min(maxShotDur, start + 0.5),
+        maxShotDur,
+      );
       shots.add(ShotItem(
         id: 'ai_shot_${i + 1}',
         index: i + 1,
@@ -582,29 +678,35 @@ Return ONLY valid JSON matching this exact schema:
         direction: (m['direction'] as String?) ?? '',
         cameraMove: (m['cameraMove'] as String?) ?? 'Steady',
         recommendedFps: ((m['recommendedFps'] as num?) ?? 24).toInt(),
-        recommendedSpeed: ((m['recommendedSpeed'] as num?) ?? 1.0).toDouble().clamp(0.4, 2.0),
+        recommendedSpeed: safeClampDouble(((m['recommendedSpeed'] as num?) ?? 1.0).toDouble(), 0.4, 2.0),
         isDropMoment: (m['isDropMoment'] as bool?) ?? false,
       ));
     }
-    if (shots.isEmpty) return null;
+    if (shots.isEmpty) {
+      return (blueprint: null, error: 'Gemini returned 0 shots.');
+    }
 
-    return MusicBlueprint(
-      conceptTitle: (jsonMap['conceptTitle'] as String?) ?? 'CINECUT CONCEPT',
-      moodSummary: (jsonMap['moodSummary'] as String?) ?? '',
-      lyricsOrVibeInsight: (jsonMap['lyricsOrVibeInsight'] as String?) ?? '',
-      recommendedCineLensTone: (jsonMap['recommendedCineLensTone'] as String?) ?? 'Metro Teal Night',
-      recommendedFps: ((jsonMap['recommendedFps'] as num?) ?? 24).toInt(),
-      editingStyleSummary: (jsonMap['editingStyleSummary'] as String?) ?? '',
-      shots: shots,
-      generatedByAi: true,
+    return (
+      blueprint: MusicBlueprint(
+        conceptTitle: (jsonMap['conceptTitle'] as String?) ?? 'CINECUT CONCEPT',
+        moodSummary: (jsonMap['moodSummary'] as String?) ?? '',
+        lyricsOrVibeInsight: (jsonMap['lyricsOrVibeInsight'] as String?) ?? '',
+        recommendedCineLensTone: (jsonMap['recommendedCineLensTone'] as String?) ?? 'Metro Teal Night',
+        recommendedFps: ((jsonMap['recommendedFps'] as num?) ?? 24).toInt(),
+        editingStyleSummary: (jsonMap['editingStyleSummary'] as String?) ?? '',
+        shots: shots,
+        generatedByAi: true,
+      ),
+      error: null,
     );
   }
 
-  Future<DirectedCutResult?> _callGeminiDirector({
+  Future<({DirectedCutResult? result, String? error})> _callGeminiDirector({
     required String apiKey,
     required String model,
     required List<AnalyzedClip> clips,
     MusicAnalysis? music,
+    required double musicStartSec,
     ({String base64, String mimeType, double duration})? audioSnippet,
     required String vibe,
     required String brief,
@@ -641,9 +743,21 @@ Return ONLY valid JSON matching this exact schema:
       }
     }
 
+    final offset = math.max(0.0, musicStartSec);
+    final shiftedDrop = music == null
+        ? 0.0
+        : ((music.dropSec - offset) > 0.5 ? (music.dropSec - offset) : 6.0);
+    final shiftedBeats = music == null
+        ? const <double>[]
+        : music.beats
+            .map((b) => b - offset)
+            .where((b) => b >= 0.0)
+            .take(36)
+            .toList();
+
     final musicInfo = music == null
         ? 'No music track attached (focus on natural narrative storytelling & J/L cuts).'
-        : 'Music track attached: BPM=${music.bpm.toStringAsFixed(1)}, pace=${music.paceProfile}, Main Beat Drop=${music.dropSec.toStringAsFixed(2)}s, key beats=${music.beats.take(36).map((b) => b.toStringAsFixed(2)).join(", ")}';
+        : 'Music track attached (timestamps aligned to timeline 0.0s): BPM=${music.bpm.toStringAsFixed(1)}, pace=${music.paceProfile}, Main Beat Drop=${shiftedDrop.toStringAsFixed(2)}s, key beats=${shiftedBeats.map((b) => b.toStringAsFixed(2)).join(", ")}';
 
     final prompt = '''
 You are the "Second Brain" AI Cinema Director inside CineCut iOS.
@@ -659,7 +773,7 @@ $clipSpecs
 Assemble the BEST cinematic edit (story-ordered, NOT blindly chronological!):
 - Start with the most compelling Hook / Establishing shot.
 - Build momentum toward the Beat Drop (if music attached), placing the strongest dynamic clip right on the drop (`"isDropCue": true`).
-- Match cut durations, speed (`0.5` slow-mo for 60fps hero/moody shots, `1.0` normal, `1.25-1.5` energetic ramp), and transitions (`"hard_cut"`, `"dissolve"`, `"dip_black"`, `"flash"`) strictly to the song's emotion and tempo.
+- Match cut durations, speed (`0.5` slow-mo for 60fps hero/moody shots, `1.0` normal, `1.25-1.5` energetic ramp), and transitions (`"hard_cut"`, `"dissolve"`, `"dip_black"`, `"flash"`, `"zoom_in"`) strictly to the song's emotion and tempo.
 - Stay strictly inside each clip's `[0, duration]` bounds (`sourceEnd - sourceStart >= 0.6`).
 - Write `rationale` and `directorNote` in crisp $lang.
 
@@ -668,7 +782,7 @@ Return ONLY valid JSON:
   "rationale": "2-sentence director explanation of the story arc & why this cut fits the music",
   "suggestedTitle": "2-3 word cinema opening title",
   "suggestedSubtitle": "Short mono subtitle (e.g. JAKARTA · 24FPS)",
-  "suggestedTitleStyle": "a24 | mono | neon | slate | none",
+  "suggestedTitleStyle": "a24 | mono | neon | slate | lower_third | none",
   "edl": [
     {
       "clipIndex": 0,
@@ -685,12 +799,13 @@ Return ONLY valid JSON:
 
     parts.add({'text': prompt});
 
-    final jsonMap = await _postGeminiJson(
+    final res = await _postGeminiJson(
       apiKey: apiKey,
       model: model,
       parts: parts,
     );
-    if (jsonMap == null) return null;
+    final jsonMap = res.json;
+    if (jsonMap == null) return (result: null, error: res.error);
 
     final rawEdl = (jsonMap['edl'] as List?) ?? const [];
     final segments = <TimelineClip>[];
@@ -700,15 +815,21 @@ Return ONLY valid JSON:
       final idx = ((m['clipIndex'] as num?) ?? -1).toInt();
       if (idx < 0 || idx >= capped.length) continue;
       final c = capped[idx];
-      final start = ((m['sourceStart'] as num?) ?? c.bestStartSec)
-          .toDouble()
-          .clamp(0.0, math.max(0.0, c.duration - 0.5));
-      final end = ((m['sourceEnd'] as num?) ?? c.bestEndSec)
-          .toDouble()
-          .clamp(start + 0.45, c.duration);
-      final speed = ((m['speed'] as num?) ?? 1.0).toDouble().clamp(0.45, 2.0);
+      final safeDur = math.max(0.15, c.duration);
+      final minSpan = math.min(0.45, safeDur);
+      final start = safeClampDouble(
+        ((m['sourceStart'] as num?) ?? c.bestStartSec).toDouble(),
+        0.0,
+        math.max(0.0, safeDur - minSpan),
+      );
+      final end = safeClampDouble(
+        ((m['sourceEnd'] as num?) ?? c.bestEndSec).toDouble(),
+        math.min(safeDur, start + minSpan),
+        safeDur,
+      );
+      final speed = safeClampDouble(((m['speed'] as num?) ?? 1.0).toDouble(), 0.45, 2.0);
       final rawTrans = (m['transition'] as String?) ?? 'hard_cut';
-      final transition = const {'hard_cut', 'dissolve', 'dip_black', 'flash'}
+      final transition = const {'hard_cut', 'dissolve', 'dip_black', 'flash', 'zoom_in'}
               .contains(rawTrans)
           ? rawTrans
           : 'hard_cut';
@@ -734,24 +855,29 @@ Return ONLY valid JSON:
       ));
     }
 
-    if (segments.isEmpty) return null;
+    if (segments.isEmpty) {
+      return (result: null, error: 'Gemini returned an empty EDL.');
+    }
 
     final rawStyle = (jsonMap['suggestedTitleStyle'] as String?) ?? 'mono';
-    final style = const {'a24', 'mono', 'neon', 'slate', 'none'}.contains(rawStyle)
+    final style = const {'a24', 'mono', 'neon', 'slate', 'lower_third', 'none'}.contains(rawStyle)
         ? rawStyle
         : 'mono';
 
-    return DirectedCutResult(
-      clips: segments,
-      rationale: (jsonMap['rationale'] as String?) ?? '',
-      suggestedTitle: (jsonMap['suggestedTitle'] as String?) ?? '',
-      suggestedSubtitle: (jsonMap['suggestedSubtitle'] as String?) ?? '',
-      suggestedTitleStyle: style,
-      generatedByAi: true,
+    return (
+      result: DirectedCutResult(
+        clips: segments,
+        rationale: (jsonMap['rationale'] as String?) ?? '',
+        suggestedTitle: (jsonMap['suggestedTitle'] as String?) ?? '',
+        suggestedSubtitle: (jsonMap['suggestedSubtitle'] as String?) ?? '',
+        suggestedTitleStyle: style,
+        generatedByAi: true,
+      ),
+      error: null,
     );
   }
 
-  Future<Map<String, dynamic>?> _postGeminiJson({
+  Future<({Map<String, dynamic>? json, String? error})> _postGeminiJson({
     required String apiKey,
     required String model,
     required List<Map<String, dynamic>> parts,
@@ -776,18 +902,56 @@ Return ONLY valid JSON:
       final res = await req.close().timeout(const Duration(seconds: 60));
       final text = await res.transform(utf8.decoder).join();
       if (res.statusCode < 200 || res.statusCode >= 300) {
-        return null;
+        String apiMsg = 'HTTP ${res.statusCode}';
+        try {
+          final errJson = jsonDecode(text);
+          if (errJson is Map && errJson['error'] is Map) {
+            final m = (errJson['error'] as Map)['message'];
+            if (m is String && m.isNotEmpty) {
+              apiMsg = 'HTTP ${res.statusCode}: $m';
+            }
+          }
+        } catch (_) {}
+        return (json: null, error: apiMsg);
       }
       final decoded = jsonDecode(text);
-      if (decoded is! Map<String, dynamic>) return null;
+      if (decoded is! Map<String, dynamic>) {
+        return (json: null, error: 'Invalid Gemini JSON payload.');
+      }
       final candidates = decoded['candidates'] as List?;
-      if (candidates == null || candidates.isEmpty) return null;
+      if (candidates == null || candidates.isEmpty) {
+        return (json: null, error: 'Gemini returned no candidates.');
+      }
       final content = (candidates.first as Map)['content'] as Map?;
       final resParts = content?['parts'] as List?;
-      if (resParts == null || resParts.isEmpty) return null;
-      final rawText = (resParts.first as Map)['text'] as String?;
-      if (rawText == null || rawText.trim().isEmpty) return null;
-      return parseJsonObject(rawText);
+      if (resParts == null || resParts.isEmpty) {
+        return (json: null, error: 'Gemini returned empty parts.');
+      }
+      // Gemini 2.5 Pro/Flash may emit thought parts (`"thought": true`) before the JSON answer.
+      // Scan non-thought parts from last to first to reliably extract the structured JSON object.
+      for (var i = resParts.length - 1; i >= 0; i--) {
+        final part = resParts[i];
+        if (part is! Map) continue;
+        if (part['thought'] == true) continue;
+        final rawText = part['text'] as String?;
+        if (rawText == null || rawText.trim().isEmpty) continue;
+        try {
+          final parsed = parseJsonObject(rawText);
+          if (parsed != null) return (json: parsed, error: null);
+        } catch (_) {}
+      }
+      // Final fallback: try all parts in reverse order
+      for (var i = resParts.length - 1; i >= 0; i--) {
+        final part = resParts[i];
+        if (part is! Map) continue;
+        final rawText = part['text'] as String?;
+        if (rawText == null || rawText.trim().isEmpty) continue;
+        try {
+          final parsed = parseJsonObject(rawText);
+          if (parsed != null) return (json: parsed, error: null);
+        } catch (_) {}
+      }
+      return (json: null, error: 'Could not parse JSON from Gemini response.');
     } finally {
       client.close(force: true);
     }

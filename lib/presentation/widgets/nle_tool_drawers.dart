@@ -25,6 +25,7 @@ class NleInspectorFrame extends StatelessWidget {
   final String title;
   final Widget? trailing;
   final VoidCallback onClose;
+  final double height;
   final Widget child;
 
   const NleInspectorFrame({
@@ -32,13 +33,14 @@ class NleInspectorFrame extends StatelessWidget {
     required this.title,
     this.trailing,
     required this.onClose,
+    this.height = 256,
     required this.child,
   });
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      height: 256,
+      height: height,
       decoration: const BoxDecoration(
         color: AppTheme.surfaceDark,
         border: Border(top: BorderSide(color: AppTheme.cinemaAmber, width: 1.0)),
@@ -53,15 +55,19 @@ class NleInspectorFrame extends StatelessWidget {
             ),
             child: Row(
               children: [
-                Text(
-                  title.toUpperCase(),
-                  style: AppTheme.monoStyle(
-                    color: AppTheme.cinemaAmber,
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w800,
+                Expanded(
+                  child: Text(
+                    title.toUpperCase(),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.monoStyle(
+                      color: AppTheme.cinemaAmber,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
                 ),
-                const Spacer(),
+                const SizedBox(width: 8),
                 if (trailing != null) ...[
                   trailing!,
                   const SizedBox(width: 8),
@@ -198,6 +204,7 @@ class _DaVinciColorPanelState extends ConsumerState<DaVinciColorPanel> {
                         min: -2.0,
                         max: 2.0,
                         display: '${c.exposure >= 0 ? '+' : ''}${c.exposure.toStringAsFixed(2)} EV',
+                        onChangeStart: notifier.pushHistoryCheckpoint,
                         onChanged: (v) => notifier.updateTimelineClip(c.copyWith(exposure: v)),
                       ),
                       _GradeSlider(
@@ -206,6 +213,7 @@ class _DaVinciColorPanelState extends ConsumerState<DaVinciColorPanel> {
                         min: -0.5,
                         max: 0.5,
                         display: '${(c.contrast * 100).round()}',
+                        onChangeStart: notifier.pushHistoryCheckpoint,
                         onChanged: (v) => notifier.updateTimelineClip(c.copyWith(contrast: v)),
                       ),
                       _GradeSlider(
@@ -214,6 +222,7 @@ class _DaVinciColorPanelState extends ConsumerState<DaVinciColorPanel> {
                         min: -1.0,
                         max: 1.0,
                         display: '${(c.saturation * 100).round()}',
+                        onChangeStart: notifier.pushHistoryCheckpoint,
                         onChanged: (v) => notifier.updateTimelineClip(c.copyWith(saturation: v)),
                       ),
                       _GradeSlider(
@@ -222,6 +231,7 @@ class _DaVinciColorPanelState extends ConsumerState<DaVinciColorPanel> {
                         min: -1.0,
                         max: 1.0,
                         display: '${(c.temperature * 100).round()}',
+                        onChangeStart: notifier.pushHistoryCheckpoint,
                         onChanged: (v) => notifier.updateTimelineClip(c.copyWith(temperature: v)),
                       ),
                       _GradeSlider(
@@ -230,6 +240,7 @@ class _DaVinciColorPanelState extends ConsumerState<DaVinciColorPanel> {
                         min: -1.0,
                         max: 1.0,
                         display: '${(c.tint * 100).round()}',
+                        onChangeStart: notifier.pushHistoryCheckpoint,
                         onChanged: (v) => notifier.updateTimelineClip(c.copyWith(tint: v)),
                       ),
                       _GradeSlider(
@@ -238,6 +249,7 @@ class _DaVinciColorPanelState extends ConsumerState<DaVinciColorPanel> {
                         min: -1.0,
                         max: 1.0,
                         display: '${(c.highlights * 100).round()}',
+                        onChangeStart: notifier.pushHistoryCheckpoint,
                         onChanged: (v) => notifier.updateTimelineClip(c.copyWith(highlights: v)),
                       ),
                       _GradeSlider(
@@ -246,6 +258,7 @@ class _DaVinciColorPanelState extends ConsumerState<DaVinciColorPanel> {
                         min: -1.0,
                         max: 1.0,
                         display: '${(c.shadows * 100).round()}',
+                        onChangeStart: notifier.pushHistoryCheckpoint,
                         onChanged: (v) => notifier.updateTimelineClip(c.copyWith(shadows: v)),
                       ),
                       _GradeSlider(
@@ -254,6 +267,7 @@ class _DaVinciColorPanelState extends ConsumerState<DaVinciColorPanel> {
                         min: 0.0,
                         max: 1.0,
                         display: '${(c.sharpen * 100).round()}',
+                        onChangeStart: notifier.pushHistoryCheckpoint,
                         onChanged: (v) => notifier.updateTimelineClip(c.copyWith(sharpen: v)),
                       ),
                     ],
@@ -268,6 +282,7 @@ class _DaVinciColorPanelState extends ConsumerState<DaVinciColorPanel> {
                             min: -0.25,
                             max: 0.25,
                             display: c.lift.toStringAsFixed(2),
+                            onChangeStart: notifier.pushHistoryCheckpoint,
                             onChanged: (v) => notifier.updateTimelineClip(c.copyWith(lift: v)),
                           ),
                           _GradeSlider(
@@ -276,6 +291,7 @@ class _DaVinciColorPanelState extends ConsumerState<DaVinciColorPanel> {
                             min: -0.4,
                             max: 0.4,
                             display: c.gamma.toStringAsFixed(2),
+                            onChangeStart: notifier.pushHistoryCheckpoint,
                             onChanged: (v) => notifier.updateTimelineClip(c.copyWith(gamma: v)),
                           ),
                           _GradeSlider(
@@ -284,6 +300,7 @@ class _DaVinciColorPanelState extends ConsumerState<DaVinciColorPanel> {
                             min: -0.4,
                             max: 0.4,
                             display: c.gain.toStringAsFixed(2),
+                            onChangeStart: notifier.pushHistoryCheckpoint,
                             onChanged: (v) => notifier.updateTimelineClip(c.copyWith(gain: v)),
                           ),
                         ],
@@ -390,6 +407,7 @@ class PremiereTransformPanel extends ConsumerWidget {
             min: 1.0,
             max: 2.5,
             display: '${(clip.scale * 100).round()}%',
+            onChangeStart: notifier.pushHistoryCheckpoint,
             onChanged: (v) => notifier.updateTimelineClip(clip.copyWith(scale: v)),
           ),
           _GradeSlider(
@@ -398,6 +416,7 @@ class PremiereTransformPanel extends ConsumerWidget {
             min: -180.0,
             max: 180.0,
             display: '${clip.rotationDeg.round()}°',
+            onChangeStart: notifier.pushHistoryCheckpoint,
             onChanged: (v) => notifier.updateTimelineClip(clip.copyWith(rotationDeg: v)),
           ),
           const SizedBox(height: 8),
@@ -471,6 +490,7 @@ class SpeedControlPanel extends ConsumerWidget {
             min: 0.25,
             max: 4.0,
             display: '${clip.speed.toStringAsFixed(2)}× (${clip.timelineDuration.toStringAsFixed(1)}s)',
+            onChangeStart: notifier.pushHistoryCheckpoint,
             onChanged: (v) => notifier.updateTimelineClip(clip.copyWith(speed: v)),
           ),
           SwitchListTile.adaptive(
@@ -586,6 +606,7 @@ class TransitionPickerPanel extends ConsumerWidget {
                 min: 0.12,
                 max: 0.80,
                 display: '${clip.transitionDuration.toStringAsFixed(2)}s',
+                onChangeStart: notifier.pushHistoryCheckpoint,
                 onChanged: (v) =>
                     notifier.updateTimelineClip(clip.copyWith(transitionDuration: v)),
               ),
@@ -616,10 +637,11 @@ class ClipAudioPanel extends ConsumerWidget {
         children: [
           _GradeSlider(
             label: 'GAIN / VOL',
-            value: clip.volume,
+            value: safeClampDouble(clip.volume, 0.0, 1.0),
             min: 0.0,
-            max: 2.0,
-            display: '${(clip.volume * 100).round()}%',
+            max: 1.0,
+            display: '${(safeClampDouble(clip.volume, 0.0, 1.0) * 100).round()}%',
+            onChangeStart: notifier.pushHistoryCheckpoint,
             onChanged: (v) => notifier.updateTimelineClip(clip.copyWith(volume: v)),
           ),
           SwitchListTile.adaptive(
@@ -659,7 +681,12 @@ class ClipAudioPanel extends ConsumerWidget {
 
 class TitleTrackPanel extends ConsumerStatefulWidget {
   final VoidCallback onClose;
-  const TitleTrackPanel({super.key, required this.onClose});
+  final double height;
+  const TitleTrackPanel({
+    super.key,
+    required this.onClose,
+    this.height = 256,
+  });
 
   @override
   ConsumerState<TitleTrackPanel> createState() => _TitleTrackPanelState();
@@ -668,12 +695,15 @@ class TitleTrackPanel extends ConsumerStatefulWidget {
 class _TitleTrackPanelState extends ConsumerState<TitleTrackPanel> {
   final _titleCtrl = TextEditingController();
   final _subCtrl = TextEditingController();
-  bool _synced = false;
+  final _titleFocus = FocusNode();
+  final _subFocus = FocusNode();
 
   @override
   void dispose() {
     _titleCtrl.dispose();
     _subCtrl.dispose();
+    _titleFocus.dispose();
+    _subFocus.dispose();
     super.dispose();
   }
 
@@ -682,17 +712,19 @@ class _TitleTrackPanelState extends ConsumerState<TitleTrackPanel> {
     final st = ref.watch(cineCutProvider);
     final notifier = ref.read(cineCutProvider.notifier);
     final p = st.polish;
-    if (!_synced) {
+    if (!_titleFocus.hasFocus && _titleCtrl.text != p.titleText) {
       _titleCtrl.text = p.titleText;
+    }
+    if (!_subFocus.hasFocus && _subCtrl.text != p.titleSubtitle) {
       _subCtrl.text = p.titleSubtitle;
-      _synced = true;
     }
     final maxDur = st.totalTimelineDuration < 1.5 ? 10.0 : st.totalTimelineDuration;
-    final tStart = p.titleStartSec.clamp(0.0, maxDur - 0.5);
-    final tEnd = p.titleEndSec.clamp(tStart + 0.5, maxDur);
+    final tStart = safeClampDouble(p.titleStartSec, 0.0, maxDur - 0.5);
+    final tEnd = safeClampDouble(p.titleEndSec, tStart + 0.5, maxDur);
 
     return NleInspectorFrame(
       title: 'Track T1 · Cinema Title & Lower Third',
+      height: widget.height,
       onClose: widget.onClose,
       child: ListView(
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
@@ -729,6 +761,7 @@ class _TitleTrackPanelState extends ConsumerState<TitleTrackPanel> {
               Expanded(
                 child: TextField(
                   controller: _titleCtrl,
+                  focusNode: _titleFocus,
                   onChanged: (v) => notifier.updatePolish(p.copyWith(titleText: v)),
                   style: const TextStyle(fontSize: 12, color: AppTheme.textPrimary),
                   decoration: const InputDecoration(
@@ -744,6 +777,7 @@ class _TitleTrackPanelState extends ConsumerState<TitleTrackPanel> {
               Expanded(
                 child: TextField(
                   controller: _subCtrl,
+                  focusNode: _subFocus,
                   onChanged: (v) => notifier.updatePolish(p.copyWith(titleSubtitle: v)),
                   style: const TextStyle(fontSize: 12, color: AppTheme.textPrimary),
                   decoration: const InputDecoration(
@@ -767,6 +801,7 @@ class _TitleTrackPanelState extends ConsumerState<TitleTrackPanel> {
             min: 0.0,
             max: maxDur,
             activeColor: AppTheme.cinemaAmber,
+            onChangeStart: (_) => notifier.pushHistoryCheckpoint(),
             onChanged: (v) {
               if (v.end - v.start < 0.5) return;
               notifier.updatePolish(p.copyWith(titleStartSec: v.start, titleEndSec: v.end));
@@ -823,6 +858,7 @@ class GlobalLookPanel extends ConsumerWidget {
             min: 0.0,
             max: 1.0,
             display: '${(p.filmGrain * 100).round()}%',
+            onChangeStart: notifier.pushHistoryCheckpoint,
             onChanged: (v) => notifier.updatePolish(p.copyWith(filmGrain: v)),
           ),
           _GradeSlider(
@@ -831,6 +867,7 @@ class GlobalLookPanel extends ConsumerWidget {
             min: 0.0,
             max: 1.0,
             display: '${(p.vignette * 100).round()}%',
+            onChangeStart: notifier.pushHistoryCheckpoint,
             onChanged: (v) => notifier.updatePolish(p.copyWith(vignette: v)),
           ),
           _GradeSlider(
@@ -839,6 +876,7 @@ class GlobalLookPanel extends ConsumerWidget {
             min: 0.0,
             max: 1.0,
             display: '${(p.cinemaContrast * 100).round()}%',
+            onChangeStart: notifier.pushHistoryCheckpoint,
             onChanged: (v) => notifier.updatePolish(p.copyWith(cinemaContrast: v)),
           ),
           SwitchListTile.adaptive(
@@ -850,6 +888,18 @@ class GlobalLookPanel extends ConsumerWidget {
             value: p.letterbox,
             onChanged: (v) => notifier.updatePolish(
               p.copyWith(letterbox: v),
+              recordHistory: true,
+            ),
+          ),
+          SwitchListTile.adaptive(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            activeTrackColor: AppTheme.cinemaAmber,
+            title: Text('OPENING / CLOSING MASTER FADE',
+                style: AppTheme.monoStyle(fontSize: 10)),
+            value: p.masterFade,
+            onChanged: (v) => notifier.updatePolish(
+              p.copyWith(masterFade: v),
               recordHistory: true,
             ),
           ),
@@ -877,6 +927,7 @@ class RatioFormatPanel extends ConsumerWidget {
           const SizedBox(height: 6),
           Wrap(
             spacing: 6,
+            runSpacing: 6,
             children: [
               for (final r in const ['9:16', '16:9', '2.39:1', '4:5'])
                 _MiniPill(
@@ -892,6 +943,7 @@ class RatioFormatPanel extends ConsumerWidget {
           const SizedBox(height: 6),
           Wrap(
             spacing: 6,
+            runSpacing: 6,
             children: [
               for (final f in const [24, 30, 60])
                 _MiniPill(
@@ -902,12 +954,18 @@ class RatioFormatPanel extends ConsumerWidget {
               _MiniPill(
                 label: 'SAFE sRGB',
                 selected: p.colorProfile == 'srgb',
-                onTap: () => notifier.updatePolish(p.copyWith(colorProfile: 'srgb')),
+                onTap: () => notifier.updatePolish(
+                  p.copyWith(colorProfile: 'srgb'),
+                  recordHistory: true,
+                ),
               ),
               _MiniPill(
                 label: 'DISPLAY P3',
                 selected: p.colorProfile == 'p3',
-                onTap: () => notifier.updatePolish(p.copyWith(colorProfile: 'p3')),
+                onTap: () => notifier.updatePolish(
+                  p.copyWith(colorProfile: 'p3'),
+                  recordHistory: true,
+                ),
               ),
             ],
           ),
@@ -935,9 +993,8 @@ class PremiereAudioMixerPanel extends ConsumerWidget {
     final st = ref.watch(cineCutProvider);
     final p = st.polish;
     final notifier = ref.read(cineCutProvider.notifier);
-    final maxMusicOffset = (st.music?.duration ?? 30.0) > 2.0
-        ? (st.music!.duration - 2.0)
-        : 1.0;
+    final musicDur = st.music?.duration ?? 0.0;
+    final maxMusicOffset = musicDur > 2.0 ? (musicDur - 2.0) : 1.0;
 
     return NleInspectorFrame(
       title: 'Premiere Audio Mixer',
@@ -958,15 +1015,17 @@ class PremiereAudioMixerPanel extends ConsumerWidget {
             min: 0.0,
             max: 1.0,
             display: '${(p.musicVolume * 100).round()}%',
+            onChangeStart: notifier.pushHistoryCheckpoint,
             onChanged: (v) => notifier.updatePolish(p.copyWith(musicVolume: v)),
           ),
           if (st.music != null)
             _GradeSlider(
               label: 'SONG START',
-              value: p.musicStartSec.clamp(0.0, maxMusicOffset),
+              value: safeClampDouble(p.musicStartSec, 0.0, maxMusicOffset),
               min: 0.0,
               max: maxMusicOffset,
               display: '${p.musicStartSec.toStringAsFixed(1)}s',
+              onChangeStart: notifier.pushHistoryCheckpoint,
               onChanged: (v) => notifier.updatePolish(p.copyWith(musicStartSec: v)),
             ),
           SwitchListTile.adaptive(
@@ -976,7 +1035,10 @@ class PremiereAudioMixerPanel extends ConsumerWidget {
             title: Text('AUTO-DUCKING ON DIALOGUE (-10 dB)',
                 style: AppTheme.monoStyle(fontSize: 10)),
             value: p.autoDucking,
-            onChanged: (v) => notifier.updatePolish(p.copyWith(autoDucking: v)),
+            onChanged: (v) => notifier.updatePolish(
+              p.copyWith(autoDucking: v),
+              recordHistory: true,
+            ),
           ),
           SwitchListTile.adaptive(
             dense: true,
@@ -985,7 +1047,10 @@ class PremiereAudioMixerPanel extends ConsumerWidget {
             title: Text('AUTO CINEMA SFX (RISER & WHOOSH)',
                 style: AppTheme.monoStyle(fontSize: 10)),
             value: p.enableSfx,
-            onChanged: (v) => notifier.updatePolish(p.copyWith(enableSfx: v)),
+            onChanged: (v) => notifier.updatePolish(
+              p.copyWith(enableSfx: v),
+              recordHistory: true,
+            ),
           ),
         ],
       ),
@@ -999,7 +1064,12 @@ class PremiereAudioMixerPanel extends ConsumerWidget {
 
 class AiDirectorPanel extends ConsumerStatefulWidget {
   final VoidCallback onClose;
-  const AiDirectorPanel({super.key, required this.onClose});
+  final double height;
+  const AiDirectorPanel({
+    super.key,
+    required this.onClose,
+    this.height = 256,
+  });
 
   @override
   ConsumerState<AiDirectorPanel> createState() => _AiDirectorPanelState();
@@ -1007,11 +1077,12 @@ class AiDirectorPanel extends ConsumerStatefulWidget {
 
 class _AiDirectorPanelState extends ConsumerState<AiDirectorPanel> {
   final _briefCtrl = TextEditingController();
-  bool _synced = false;
+  final _briefFocus = FocusNode();
 
   @override
   void dispose() {
     _briefCtrl.dispose();
+    _briefFocus.dispose();
     super.dispose();
   }
 
@@ -1020,13 +1091,13 @@ class _AiDirectorPanelState extends ConsumerState<AiDirectorPanel> {
     final s = AppStrings.of(context);
     final st = ref.watch(cineCutProvider);
     final notifier = ref.read(cineCutProvider.notifier);
-    if (!_synced) {
+    if (!_briefFocus.hasFocus && _briefCtrl.text != st.creativeBrief) {
       _briefCtrl.text = st.creativeBrief;
-      _synced = true;
     }
 
     return NleInspectorFrame(
       title: st.hasGeminiKey ? 'Second Brain · Gemini AI' : 'Second Brain · Offline DSP',
+      height: widget.height,
       onClose: widget.onClose,
       child: ListView(
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
@@ -1056,6 +1127,7 @@ class _AiDirectorPanelState extends ConsumerState<AiDirectorPanel> {
           const SizedBox(height: 8),
           TextField(
             controller: _briefCtrl,
+            focusNode: _briefFocus,
             onChanged: notifier.setCreativeBrief,
             style: const TextStyle(fontSize: 12, color: AppTheme.textPrimary),
             decoration: InputDecoration(
@@ -1117,6 +1189,7 @@ class _GradeSlider extends StatelessWidget {
   final double min;
   final double max;
   final String display;
+  final VoidCallback? onChangeStart;
   final ValueChanged<double> onChanged;
 
   const _GradeSlider({
@@ -1125,6 +1198,7 @@ class _GradeSlider extends StatelessWidget {
     required this.min,
     required this.max,
     required this.display,
+    this.onChangeStart,
     required this.onChanged,
   });
 
@@ -1147,9 +1221,10 @@ class _GradeSlider extends StatelessWidget {
               trackHeight: 2.2,
             ),
             child: Slider(
-              value: value.clamp(min, max),
+              value: safeClampDouble(value, min, max),
               min: min,
               max: max,
+              onChangeStart: onChangeStart == null ? null : (_) => onChangeStart!(),
               onChanged: onChanged,
             ),
           ),

@@ -40,6 +40,7 @@ class CineCutState {
   final bool busyMusic;
   final bool busyBlueprint;
   final bool busyImportingClips;
+  final String? busyAttachingShotId;
   final bool busyDirecting;
   final bool busyRendering;
   final String? statusMessage;
@@ -71,6 +72,7 @@ class CineCutState {
     this.busyMusic = false,
     this.busyBlueprint = false,
     this.busyImportingClips = false,
+    this.busyAttachingShotId,
     this.busyDirecting = false,
     this.busyRendering = false,
     this.statusMessage,
@@ -122,6 +124,8 @@ class CineCutState {
     bool? busyMusic,
     bool? busyBlueprint,
     bool? busyImportingClips,
+    String? busyAttachingShotId,
+    bool clearBusyAttachingShot = false,
     bool? busyDirecting,
     bool? busyRendering,
     String? statusMessage,
@@ -154,6 +158,9 @@ class CineCutState {
       busyMusic: busyMusic ?? this.busyMusic,
       busyBlueprint: busyBlueprint ?? this.busyBlueprint,
       busyImportingClips: busyImportingClips ?? this.busyImportingClips,
+      busyAttachingShotId: clearBusyAttachingShot
+          ? null
+          : (busyAttachingShotId ?? this.busyAttachingShotId),
       busyDirecting: busyDirecting ?? this.busyDirecting,
       busyRendering: busyRendering ?? this.busyRendering,
       statusMessage: clearStatus ? null : (statusMessage ?? this.statusMessage),
@@ -197,6 +204,7 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
   final List<_HistorySnapshot> _undoStack = [];
   final List<_HistorySnapshot> _redoStack = [];
   Timer? _previewDebounce;
+  bool _userModifiedPolishBeforeHydrate = false;
 
   CineCutNotifier({
     required this.engine,
@@ -220,6 +228,15 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       _undoStack.removeAt(0);
     }
     _redoStack.clear();
+  }
+
+  /// Captures the pre-edit snapshot once before a continuous drag (trim handle or slider).
+  void pushHistoryCheckpoint() {
+    _pushHistory();
+    state = state.copyWith(
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
   }
 
   void undo() {
@@ -290,14 +307,16 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       final sfx = prefs.getBool(_kSfx) ?? true;
       state = state.copyWith(
         hydrated: true,
-        geminiApiKey: key,
+        geminiApiKey: state.geminiApiKey.isEmpty ? key : state.geminiApiKey,
         geminiModel: model,
-        polish: state.polish.copyWith(
-          aspectRatio: aspect,
-          colorProfile: color,
-          autoDucking: ducking,
-          enableSfx: sfx,
-        ),
+        polish: _userModifiedPolishBeforeHydrate
+            ? state.polish
+            : state.polish.copyWith(
+                aspectRatio: aspect,
+                colorProfile: color,
+                autoDucking: ducking,
+                enableSfx: sfx,
+              ),
       );
     } catch (_) {
       state = state.copyWith(hydrated: true);
@@ -370,14 +389,21 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
   void setSelectedVibe(String vibe) =>
       state = state.copyWith(selectedVibe: vibe);
 
-  void updatePolish(GlobalPolish polish, {bool recordHistory = false}) {
+  void updatePolish(
+    GlobalPolish polish, {
+    bool recordHistory = false,
+    bool syncPreview = true,
+  }) {
+    _userModifiedPolishBeforeHydrate = true;
     if (recordHistory) _pushHistory();
     state = state.copyWith(
       polish: polish,
       canUndo: _undoStack.isNotEmpty,
       canRedo: _redoStack.isNotEmpty,
     );
-    schedulePreviewSync();
+    if (syncPreview) {
+      schedulePreviewSync();
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -385,17 +411,28 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
   // --------------------------------------------------------------------------
 
   /// Razor Split (`✂`): splits the clip sitting under [playheadSec] into 2 clips!
-  bool splitAtPlayhead(double playheadSec) {
+  /// If [requiredClipId] is provided, only splits when the playhead lies inside that clip.
+  bool splitAtPlayhead(double playheadSec, {String? requiredClipId}) {
     if (state.timeline.isEmpty) return false;
     var cursor = 0.0;
     for (var i = 0; i < state.timeline.length; i++) {
       final clip = state.timeline[i];
       final dur = clip.timelineDuration;
       final end = cursor + dur;
-      if (playheadSec > cursor + 0.20 && playheadSec < end - 0.20) {
+      if (playheadSec > cursor + 0.18 && playheadSec < end - 0.18) {
+        if (requiredClipId != null && clip.id != requiredClipId) {
+          return false;
+        }
+        final srcSpan = clip.sourceEnd - clip.sourceStart;
+        if (srcSpan < 0.36) {
+          return false;
+        }
         final offsetTimeline = playheadSec - cursor;
-        final splitSource = (clip.sourceStart + offsetTimeline * clip.speed)
-            .clamp(clip.sourceStart + 0.18, clip.sourceEnd - 0.18);
+        final splitSource = safeClampDouble(
+          clip.sourceStart + offsetTimeline * clip.speed,
+          clip.sourceStart + 0.18,
+          clip.sourceEnd - 0.18,
+        );
         if (splitSource <= clip.sourceStart + 0.15 ||
             splitSource >= clip.sourceEnd - 0.15) {
           return false;
@@ -663,6 +700,7 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       }
       final blueprint = await brain.generateMusicBlueprint(
         music: music,
+        musicStartSec: state.polish.musicStartSec,
         themeHint: state.conceptThemeHint,
         isId: isId,
         geminiApiKey: state.geminiApiKey,
@@ -673,6 +711,8 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
         blueprint: blueprint,
         busyBlueprint: false,
         clearStatus: true,
+        errorMessage: blueprint.aiFallbackReason,
+        clearError: blueprint.aiFallbackReason == null,
       );
     } catch (e) {
       state = state.copyWith(
@@ -693,29 +733,48 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
   }
 
   Future<void> attachClipToShot(String shotId, {required bool isId}) async {
-    final bp = state.blueprint;
-    if (bp == null) return;
+    if (state.blueprint == null || state.busyAttachingShotId != null) return;
+    state = state.copyWith(
+      busyAttachingShotId: shotId,
+      clearError: true,
+      statusMessage: isId
+          ? 'Menganalisis klip untuk shot...'
+          : 'Analyzing clip for shot...',
+    );
     try {
       final paths = await engine.pickVideosFromPhotos(limit: 1);
-      if (paths.isEmpty) return;
+      if (paths.isEmpty) {
+        state = state.copyWith(clearBusyAttachingShot: true, clearStatus: true);
+        return;
+      }
       final path = paths.first;
       final clip = await engine.analyzeClip(
         id: 'clip_${DateTime.now().microsecondsSinceEpoch}',
         videoPath: path,
         name: 'SHOT ${state.clips.length + 1}',
       );
+      // Re-read latest blueprint after await to prevent overwriting newer state
+      final latestBp = state.blueprint;
       final updatedClips = [...state.clips, clip];
-      final updatedShots = bp.shots
+      final updatedShots = latestBp?.shots
           .map((s) => s.id == shotId
               ? s.copyWith(completed: true, attachedClipPath: path)
               : s)
           .toList();
       state = state.copyWith(
         clips: updatedClips,
-        blueprint: bp.copyWith(shots: updatedShots),
+        blueprint: (latestBp != null && updatedShots != null)
+            ? latestBp.copyWith(shots: updatedShots)
+            : latestBp,
+        clearBusyAttachingShot: true,
+        clearStatus: true,
       );
     } catch (e) {
-      state = state.copyWith(errorMessage: _cleanError(e));
+      state = state.copyWith(
+        clearBusyAttachingShot: true,
+        clearStatus: true,
+        errorMessage: _cleanError(e),
+      );
     }
   }
 
@@ -729,11 +788,13 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       if (path == null) continue;
       final analyzed = byPath[path];
       if (analyzed == null) continue;
-      final speed = shot.recommendedSpeed.clamp(0.5, 2.0);
-      final neededSrc = (shot.duration * speed).clamp(0.5, analyzed.duration);
-      final start = analyzed.bestStartSec
-          .clamp(0.0, (analyzed.duration - neededSrc).clamp(0.0, analyzed.duration));
-      final end = (start + neededSrc).clamp(start + 0.4, analyzed.duration);
+      final safeDur = analyzed.duration > 0.15 ? analyzed.duration : 0.15;
+      final minSpan = safeDur < 0.4 ? safeDur : 0.4;
+      final speed = safeClampDouble(shot.recommendedSpeed, 0.5, 2.0);
+      final neededSrc = safeClampDouble(shot.duration * speed, minSpan, safeDur);
+      final maxStart = (safeDur - neededSrc) > 0.0 ? (safeDur - neededSrc) : 0.0;
+      final start = safeClampDouble(analyzed.bestStartSec, 0.0, maxStart);
+      final end = safeClampDouble(start + neededSrc, start + minSpan, safeDur);
       built.add(TimelineClip(
         id: 'shot_tl_${shot.id}',
         sourceClipId: analyzed.id,
@@ -791,6 +852,7 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
         return;
       }
       final analyzed = <AnalyzedClip>[];
+      String? lastFail;
       for (var i = 0; i < paths.length; i++) {
         state = state.copyWith(
           statusMessage: isId
@@ -805,10 +867,19 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
             name: 'CLIP ${state.clips.length + analyzed.length + 1}',
           );
           analyzed.add(item);
-        } catch (_) {}
+        } catch (e) {
+          lastFail = _cleanError(e);
+        }
       }
       if (analyzed.isEmpty) {
-        state = state.copyWith(busyImportingClips: false, clearStatus: true);
+        state = state.copyWith(
+          busyImportingClips: false,
+          clearStatus: true,
+          errorMessage: lastFail ??
+              (isId
+                  ? 'Gagal memuat klip video yang dipilih.'
+                  : 'Failed to analyze selected video clips.'),
+        );
         return;
       }
       _pushHistory();
@@ -873,6 +944,7 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       final directed = await brain.directTimelineCut(
         clips: state.clips,
         music: state.music,
+        musicStartSec: state.polish.musicStartSec,
         vibe: state.selectedVibe,
         brief: state.creativeBrief,
         isId: isId,
@@ -902,6 +974,8 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
         ),
         busyDirecting: false,
         clearStatus: true,
+        errorMessage: directed.aiFallbackReason,
+        clearError: directed.aiFallbackReason == null,
       );
       schedulePreviewSync(immediate: true, seekTo: 0.0);
     } catch (e) {
@@ -917,7 +991,7 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
   // MASTER EXPORT & EXPORTS LIBRARY
   // --------------------------------------------------------------------------
 
-  Future<String?> renderCurrentTimeline({
+  Future<({String path, bool savedToPhotos, String? saveError})?> renderCurrentTimeline({
     bool saveToPhotos = false,
     required bool isId,
   }) async {
@@ -938,7 +1012,11 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
       );
       await refreshExports();
       state = state.copyWith(busyRendering: false, clearStatus: true);
-      return out.path;
+      return (
+        path: out.path,
+        savedToPhotos: out.savedToPhotos,
+        saveError: out.saveError,
+      );
     } catch (e) {
       state = state.copyWith(
         busyRendering: false,
@@ -950,7 +1028,9 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
   }
 
   Future<void> cancelRender() async {
-    await engine.cancelRender();
+    try {
+      await engine.cancelRender();
+    } catch (_) {}
     state = state.copyWith(busyRendering: false, clearStatus: true);
   }
 
@@ -962,8 +1042,12 @@ class CineCutNotifier extends StateNotifier<CineCutState> {
   }
 
   Future<void> deleteExport(String path) async {
-    await engine.deleteFile(path);
-    await refreshExports();
+    try {
+      await engine.deleteFile(path);
+      await refreshExports();
+    } catch (e) {
+      state = state.copyWith(errorMessage: _cleanError(e));
+    }
   }
 
   Future<void> saveExportToPhotos(String path) async {
